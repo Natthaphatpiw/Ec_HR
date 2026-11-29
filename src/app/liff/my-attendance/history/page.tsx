@@ -6,7 +6,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { listAttendanceForEmployee } from "@/lib/data";
-import { formatDate, formatTime } from "@/lib/utils";
+import { bangkokDateKey, formatDate, formatTime } from "@/lib/utils";
 
 export default async function AttendanceHistoryPage() {
   const t = await getTranslations("liff.myAttendance");
@@ -23,7 +23,7 @@ export default async function AttendanceHistoryPage() {
 
   const byDate = new Map<string, typeof attendance>();
   for (const a of attendance) {
-    const key = a.timestamp.slice(0, 10);
+    const key = bangkokDateKey(a.timestamp);
     if (!byDate.has(key)) byDate.set(key, []);
     byDate.get(key)!.push(a);
   }

@@ -1,5 +1,6 @@
 import { strToU8, zipSync } from "fflate";
 import type { WorkforceAnalytics } from "@/lib/analytics";
+import { bangkokDateKey } from "@/lib/utils";
 
 export type AnalyticsExportDataset =
   | "all"
@@ -142,7 +143,7 @@ function buildSheets(analytics: WorkforceAnalytics, dataset: AnalyticsExportData
   const { raw } = analytics;
   const employeeById = new Map(raw.employees.map((employee) => [employee.id, employee]));
   const attendanceInRange = raw.attendance.filter((row) => {
-    const date = row.timestamp.slice(0, 10);
+    const date = bangkokDateKey(row.timestamp);
     return date >= analytics.rangeStart && date <= analytics.rangeEnd;
   });
   const leaveInRange = raw.leaveRequests.filter(
@@ -428,8 +429,22 @@ const stylesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 export function buildAnalyticsWorkbook(
   analytics: WorkforceAnalytics,
   dataset: AnalyticsExportDataset,
+  options: { canViewPayroll?: boolean } = {},
 ): Uint8Array {
-  const sheets = buildSheets(analytics, dataset);
+  const sheets = buildSheets(analytics, dataset).filter((sheet) => options.canViewPayroll !== false || !["Payroll", "Performance"].includes(sheet.name));
+  if (options.canViewPayroll === false) {
+    for (const sheet of sheets) {
+      if (sheet.name === "Employees") {
+        const salaryIndex = sheet.columns.findIndex((column) => column.header === "Base salary");
+        if (salaryIndex >= 0) {
+          sheet.columns.splice(salaryIndex, 1);
+          sheet.rows.forEach((row) => row.splice(salaryIndex, 1));
+        }
+      }
+      if (sheet.name === "Summary") sheet.rows = sheet.rows.filter((row) => !["Latest gross payroll", "Latest net payroll", "Employer SSO cost", "Salary coverage rate (%)"].includes(String(row[0])));
+      if (sheet.name === "Sources") sheet.rows = sheet.rows.filter((row) => !["Payroll", "Performance"].includes(String(row[0])));
+    }
+  }
   const sheetEntries = sheets
     .map(
       (sheet, index) =>

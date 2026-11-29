@@ -19,7 +19,7 @@ const REASONS = [
   {
     icon: Sparkles,
     title: "AI ที่เข้าใจ HR คนไทย",
-    body: "พัฒนาโดยทีม HR + AI ใช้ Claude Sonnet 4.6 ตอบเป็นภาษาไทย/อังกฤษ/จีน",
+    body: "ผู้ช่วย AI ค้นข้อมูลตามสิทธิ์ของผู้ใช้และตอบเป็นภาษาไทย อังกฤษ หรือจีน",
   },
   {
     icon: DatabaseZap,
@@ -49,7 +49,7 @@ const REASONS = [
   {
     icon: Wrench,
     title: "API + Webhook ปรับแต่งต่อได้",
-    body: "เปิด Mastra agent tools + REST API ต่อกับ payroll/ERP ของคุณได้",
+    body: "ค้นข้อมูลการลงเวลา การลา OT และตารางงานผ่านผู้ช่วย AI ตามสิทธิ์ของบัญชี",
   },
 ];
 

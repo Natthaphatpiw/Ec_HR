@@ -1,6 +1,8 @@
 import Link from "next/link";
 import { Calculator, FileText, Info, ShieldCheck } from "lucide-react";
 import { getTranslations } from "next-intl/server";
+import { notFound } from "next/navigation";
+import { requireDashboardAccess } from "@/lib/dashboard-access";
 import { DashboardTopbar } from "@/components/dashboard/topbar";
 import { AnalyticsExportMenu } from "@/components/analytics/analytics-export-menu";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
@@ -17,7 +19,6 @@ import {
 } from "@/components/ui/table";
 import {
   getActiveSsoConfig,
-  getDefaultOrganizationId,
   getEmployeeName,
   listEmployeesForOrg,
   listPayrolls,
@@ -46,7 +47,9 @@ export default async function PayrollPage({
 }: {
   searchParams: Promise<PayrollSearchParams>;
 }) {
-  const orgId = getDefaultOrganizationId();
+  const access = await requireDashboardAccess();
+  if (!access.canViewPayroll || access.scope !== "organization") notFound();
+  const orgId = access.orgId;
   const [t, employees, payrolls, params] = await Promise.all([
     getTranslations("dashboard.payroll"),
     listEmployeesForOrg(orgId),
@@ -276,20 +279,16 @@ export default async function PayrollPage({
                         )}
                       </TableCell>
                       <TableCell className="text-right">
-                        {payroll.payslipPdfUrl ? (
-                          <Button asChild variant="ghost" size="sm" className="h-7 px-2">
-                            <a
-                              href={payroll.payslipPdfUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              aria-label={`Open payslip for ${name}`}
-                            >
-                              <FileText className="h-3.5 w-3.5" />
-                            </a>
-                          </Button>
-                        ) : (
-                          <span className="text-xs text-navy-400">Not attached</span>
-                        )}
+                        <Button asChild variant="ghost" size="sm" className="h-7 px-2">
+                          <a
+                            href={`/api/payslips/${encodeURIComponent(payroll.id)}/pdf`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            aria-label={`Open payslip for ${name}`}
+                          >
+                            <FileText className="h-3.5 w-3.5" />
+                          </a>
+                        </Button>
                       </TableCell>
                     </TableRow>
                   );

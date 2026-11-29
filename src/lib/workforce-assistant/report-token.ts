@@ -17,6 +17,8 @@ const reportTokenDataSchema = z.object({
   answer: z.string().max(2400),
   report: workforceReportPayloadSchema,
   createdAt: z.string().datetime(),
+  actorKey: z.string().max(100).optional(),
+  scopeFingerprint: z.string().length(64).optional(),
 });
 
 const continuationDataSchema = z.object({
@@ -33,15 +35,16 @@ export interface WorkforceReportTokenData {
   answer: string;
   report: WorkforceReportPayload;
   createdAt: string;
+  actorKey?: string;
+  scopeFingerprint?: string;
 }
 
 function signingSecret(): string {
-  return (
-    process.env.WORKFORCE_REPORT_SIGNING_SECRET ??
-    process.env.DASHBOARD_SESSION_SECRET ??
-    process.env.LIFF_SESSION_SECRET ??
-    "ec-aihr-local-demo-report-signing-v1"
-  );
+  for (const candidate of [process.env.WORKFORCE_REPORT_SIGNING_SECRET, process.env.DASHBOARD_SESSION_SECRET, process.env.LIFF_SESSION_SECRET]) {
+    if (candidate && candidate.length >= 32) return candidate;
+  }
+  if (process.env.NODE_ENV !== "production" && process.env.DEMO_MODE === "true") return "ec-aihr-local-demo-report-signing-v1";
+  throw new Error("A report signing secret of at least 32 characters is required.");
 }
 
 function signature(prefix: string, body: string): string {

@@ -1,10 +1,8 @@
-import { Check, Filter, X } from "lucide-react";
 import { getTranslations } from "next-intl/server";
 import { DashboardTopbar } from "@/components/dashboard/topbar";
 import { AnalyticsExportMenu } from "@/components/analytics/analytics-export-menu";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
@@ -15,24 +13,18 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import {
-  getDefaultOrganizationId,
-  getEmployeeName,
-  listEmployeesForOrg,
-  listLeaveRequestsForOrg,
-  listOvertimeRequestsForOrg,
-} from "@/lib/data";
+import { getEmployeeName } from "@/lib/data";
+import { requireDashboardAccess } from "@/lib/dashboard-access";
+import { getDashboardMonitoringData } from "@/lib/dashboard-monitoring";
 import { formatDate } from "@/lib/utils";
 
 export default async function LeavePage() {
-  const orgId = getDefaultOrganizationId();
-  const [t, tCommon, employees, leaves, ots] = await Promise.all([
+  const access = await requireDashboardAccess();
+  const [t, data] = await Promise.all([
     getTranslations("dashboard.leave"),
-    getTranslations("common"),
-    listEmployeesForOrg(orgId),
-    listLeaveRequestsForOrg(orgId),
-    listOvertimeRequestsForOrg(orgId),
+    getDashboardMonitoringData(access),
   ]);
+  const { employees, leaves, overtime: ots, referenceDate } = data;
   const empMap = new Map(employees.map((e) => [e.id, e]));
 
   return (
@@ -62,7 +54,7 @@ export default async function LeavePage() {
                 OT hours this month
               </div>
               <div className="mt-2 text-3xl font-semibold text-navy-900">
-                {ots.filter((o) => o.status === "approved").reduce((acc, o) => acc + o.hours, 0)}h
+                {ots.filter((o) => o.status === "approved" && o.date.startsWith(referenceDate.slice(0, 7))).reduce((acc, o) => acc + o.hours, 0)}h
               </div>
             </CardContent>
           </Card>
@@ -75,11 +67,7 @@ export default async function LeavePage() {
               <TabsTrigger value="ot">{t("otTab")}</TabsTrigger>
             </TabsList>
             <div className="flex items-center gap-2">
-              <Button variant="outline" size="sm">
-                <Filter className="h-3.5 w-3.5" />
-                {tCommon("filter")}
-              </Button>
-              <AnalyticsExportMenu days={90} />
+              <AnalyticsExportMenu days={90} canViewPayroll={access.canViewPayroll} />
             </div>
           </div>
 
@@ -87,7 +75,7 @@ export default async function LeavePage() {
             <Card>
               <CardHeader>
                 <CardTitle>{t("leaveTab")} requests</CardTitle>
-                <CardDescription>Approve or reject leave requests from your team</CardDescription>
+                <CardDescription>ติดตามคำขอในขอบเขตของคุณ การอนุมัติทำผ่านการ์ด LINE</CardDescription>
               </CardHeader>
               <CardContent className="p-0">
                 <Table>
@@ -99,7 +87,6 @@ export default async function LeavePage() {
                       <TableHead>{t("days")}</TableHead>
                       <TableHead>{t("reason")}</TableHead>
                       <TableHead>Status</TableHead>
-                      <TableHead className="text-right">{tCommon("actions")}</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -135,33 +122,16 @@ export default async function LeavePage() {
                           <TableCell>
                             <Badge
                               variant={
-                                l.status === "approved"
-                                  ? "success"
-                                  : l.status === "rejected"
-                                    ? "danger"
-                                    : "warning"
+                                l.status === "pending" ? "default" : "muted"
                               }
                             >
                               {l.status}
                             </Badge>
                           </TableCell>
-                          <TableCell className="text-right">
-                            {l.status === "pending" ? (
-                              <div className="flex justify-end gap-1.5">
-                                <Button size="sm" variant="outline" className="h-7 px-2">
-                                  <X className="h-3.5 w-3.5" />
-                                </Button>
-                                <Button size="sm" className="h-7 px-2">
-                                  <Check className="h-3.5 w-3.5" />
-                                </Button>
-                              </div>
-                            ) : (
-                              <span className="text-xs text-navy-400">—</span>
-                            )}
-                          </TableCell>
                         </TableRow>
                       );
                     })}
+                    {leaves.length === 0 && <TableRow><TableCell colSpan={6} className="py-8 text-center text-navy-500">ยังไม่มีคำขอลาในขอบเขตของคุณ</TableCell></TableRow>}
                   </TableBody>
                 </Table>
               </CardContent>
@@ -172,7 +142,7 @@ export default async function LeavePage() {
             <Card>
               <CardHeader>
                 <CardTitle>{t("otTab")} requests</CardTitle>
-                <CardDescription>Calculated at Thai labor law rates (1.5x / 2x / 3x)</CardDescription>
+                <CardDescription>ติดตามวันที่ ชั่วโมง และผลพิจารณาคำขอ OT ของพนักงานในขอบเขตของคุณ</CardDescription>
               </CardHeader>
               <CardContent className="p-0">
                 <Table>
@@ -183,7 +153,6 @@ export default async function LeavePage() {
                       <TableHead>Hours</TableHead>
                       <TableHead>{t("reason")}</TableHead>
                       <TableHead>Status</TableHead>
-                      <TableHead className="text-right">{tCommon("actions")}</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -216,33 +185,16 @@ export default async function LeavePage() {
                           <TableCell>
                             <Badge
                               variant={
-                                o.status === "approved"
-                                  ? "success"
-                                  : o.status === "rejected"
-                                    ? "danger"
-                                    : "warning"
+                                o.status === "pending" ? "default" : "muted"
                               }
                             >
                               {o.status}
                             </Badge>
                           </TableCell>
-                          <TableCell className="text-right">
-                            {o.status === "pending" ? (
-                              <div className="flex justify-end gap-1.5">
-                                <Button size="sm" variant="outline" className="h-7 px-2">
-                                  <X className="h-3.5 w-3.5" />
-                                </Button>
-                                <Button size="sm" className="h-7 px-2">
-                                  <Check className="h-3.5 w-3.5" />
-                                </Button>
-                              </div>
-                            ) : (
-                              <span className="text-xs text-navy-400">—</span>
-                            )}
-                          </TableCell>
                         </TableRow>
                       );
                     })}
+                    {ots.length === 0 && <TableRow><TableCell colSpan={5} className="py-8 text-center text-navy-500">ยังไม่มีคำขอ OT ในขอบเขตของคุณ</TableCell></TableRow>}
                   </TableBody>
                 </Table>
               </CardContent>

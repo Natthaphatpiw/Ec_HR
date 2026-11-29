@@ -1,22 +1,24 @@
-import { redirect } from "next/navigation";
 import { DashboardShell } from "@/components/dashboard/dashboard-shell";
 import { WorkforceAssistantProvider } from "@/components/dashboard/workforce-assistant";
-import { isDashboardOwnerAuthorized } from "@/lib/dashboard-session";
-import {
-  loadDemoWorkforceDataset,
-  shouldUseDemoWorkforceSource,
-} from "@/lib/demo-workforce";
-import { currentBangkokDate } from "@/lib/workforce-assistant/dates";
+import { requireDashboardAccess } from "@/lib/dashboard-access";
+import { getEmployeeName } from "@/lib/data";
+import { dashboardReferenceDate } from "@/lib/dashboard-monitoring";
 
 export default async function DashboardLayout({ children }: { children: React.ReactNode }) {
-  if (!(await isDashboardOwnerAuthorized())) redirect("/login");
-  const referenceDate = shouldUseDemoWorkforceSource()
-    ? loadDemoWorkforceDataset().period.endDate
-    : currentBangkokDate();
+  const access = await requireDashboardAccess();
+  const referenceDate = dashboardReferenceDate(access);
+  const identity = {
+    displayName: access.actor ? getEmployeeName(access.actor, "th") : "ผู้ดูแลองค์กร",
+    organizationName: access.organization.business_name || access.organization.name,
+    scope: access.scope,
+    canViewPayroll: access.canViewPayroll,
+    canManageOrganization: access.canManageOrganization,
+    readOnlyDemo: access.readOnlyDemo,
+  };
 
   return (
     <WorkforceAssistantProvider referenceDate={referenceDate}>
-      <DashboardShell>{children}</DashboardShell>
+      <DashboardShell identity={identity}>{children}</DashboardShell>
     </WorkforceAssistantProvider>
   );
 }

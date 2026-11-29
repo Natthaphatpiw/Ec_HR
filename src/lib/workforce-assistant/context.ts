@@ -1,10 +1,10 @@
 import "server-only";
 
 import type { AnalyticsAccess } from "@/lib/analytics-access";
-import { getWorkforceAnalytics, type WorkforceAnalytics } from "@/lib/analytics";
+import type { WorkforceAnalytics } from "@/lib/analytics";
+import { loadAuthorizedWorkforceAnalytics } from "@/lib/analytics-authorized";
 import {
   DEMO_WORKFORCE_SOURCE_ID,
-  buildDemoWorkforceAnalytics,
   getDemoWorkforceDailyRoster,
   getDemoWorkforceDates,
   getDemoWorkforceEmployeeStats,
@@ -17,6 +17,7 @@ import {
   resolveRequestedDateWindow,
   type WorkforceAssistantClock,
 } from "./dates";
+import { bangkokDateKey, bangkokTimeKey } from "@/lib/utils";
 
 export interface WorkforceAssistantContext {
   sourceId: string;
@@ -118,13 +119,13 @@ function liveRequestedRoster(
 
   return analytics.raw.attendance
     .filter((row) => {
-      const date = row.timestamp.slice(0, 10);
+      const date = bangkokDateKey(row.timestamp);
       return date >= startDate && date <= endDate;
     })
     .slice(0, 500)
     .map((row) => ({
-      date: row.timestamp.slice(0, 10),
-      time: row.timestamp.slice(11, 16),
+      date: bangkokDateKey(row.timestamp),
+      time: bangkokTimeKey(row.timestamp),
       type: row.type,
       status: row.status,
       employeeCode: employeeById.get(row.employee_id)?.employeeCode ?? row.employee_id.slice(0, 8),
@@ -138,7 +139,7 @@ export async function buildWorkforceAssistantContext(
   access: AnalyticsAccess,
   message: string,
 ): Promise<WorkforceAssistantContext> {
-  const useJsonSource = shouldUseDemoWorkforceSource(access.orgId);
+  const useJsonSource = access.scope === "organization" && shouldUseDemoWorkforceSource(access.orgId);
   const demoDataset = useJsonSource ? loadDemoWorkforceDataset() : null;
   const clock = getWorkforceAssistantClock(demoDataset?.period.endDate);
   const resolvedPeriod = resolveRequestedDateWindow(
@@ -149,20 +150,11 @@ export async function buildWorkforceAssistantContext(
     180,
     Math.max(7, enumerateDates(resolvedPeriod.startDate, resolvedPeriod.endDate, 181).length),
   );
-  const analytics = useJsonSource
-    ? buildDemoWorkforceAnalytics(requestedDays, {
-        orgId: access.orgId,
-        scope: access.scope,
-        startDate: resolvedPeriod.startDate,
-        endDate: resolvedPeriod.endDate,
-      })
-    : await getWorkforceAnalytics({
-        orgId: access.orgId,
-        startDate: resolvedPeriod.startDate,
-        endDate: resolvedPeriod.endDate,
-        employeeIds: access.employeeIds,
-        scope: access.scope,
-      });
+  const analytics = await loadAuthorizedWorkforceAnalytics(access, {
+    days: requestedDays,
+    startDate: resolvedPeriod.startDate,
+    endDate: resolvedPeriod.endDate,
+  });
 
   if (useJsonSource) {
     const dataset = demoDataset ?? loadDemoWorkforceDataset();

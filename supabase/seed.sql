@@ -1,4 +1,6 @@
 -- EC AIHR (eCloudtec Thailand) — Seed / Mock Data
+-- v9 chat sessions/turns deliberately have no seeds: conversations are created
+-- only for authenticated actors by the v9 RPCs, never during HR demo seeding.
 -- Run after schema.sql. Safe to re-run after TRUNCATE.
 
 -- Organization

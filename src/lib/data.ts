@@ -55,7 +55,7 @@ import type {
   SubordinateLink,
   SupervisorGrant,
 } from "./types";
-import { haversineMeters } from "./utils";
+import { bangkokDateKey, haversineMeters } from "./utils";
 
 const ORG_ID = "11111111-1111-1111-1111-111111111111";
 const TRIAL_DAYS = 30;
@@ -2528,6 +2528,18 @@ export async function listPayrollsForEmployee(employeeId: string): Promise<Payro
   return (data ?? []) as Payroll[];
 }
 
+export async function getPayrollById(id: string): Promise<Payroll | undefined> {
+  if (isDemo()) return PAYROLLS.find((payroll) => payroll.id === id);
+  const sb = supabaseAdmin();
+  const { data, error } = await sb
+    .from("payrolls")
+    .select("*")
+    .eq("id", id)
+    .maybeSingle();
+  if (error) throw new Error(`getPayrollById: ${error.message}`);
+  return (data as Payroll) ?? undefined;
+}
+
 // =========================================================================
 // Performance reviews (kept demo-only)
 // =========================================================================
@@ -2588,12 +2600,12 @@ export async function getDashboardStats(
     listOvertimeRequestsForOrg(orgId),
   ]);
   const today =
-    logs.find((log) => log.type === "in")?.timestamp.slice(0, 10) ??
-    (isDemo() ? "2026-05-09" : new Date().toISOString().slice(0, 10));
+    (logs.find((log) => log.type === "in") ? bangkokDateKey(logs.find((log) => log.type === "in")!.timestamp) : undefined) ??
+    (isDemo() ? "2026-05-09" : bangkokDateKey());
   const active = employees.filter((employee) => employee.account_status === "active");
   const attendanceEligible = active.filter((employee) => employee.role !== "executive");
   const todayLogs = logs.filter(
-    (l) => l.timestamp.startsWith(today) && l.type === "in",
+    (l) => bangkokDateKey(l.timestamp) === today && l.type === "in",
   );
   const present = new Set(todayLogs.map((l) => l.employee_id)).size;
   const late = todayLogs.filter((l) => l.status === "late").length;
@@ -2629,13 +2641,13 @@ export async function getAttendanceTrend(
     (employee) => employee.account_status === "active" && employee.role !== "executive",
   ).length;
   const anchor =
-    logs.find((log) => log.type === "in")?.timestamp.slice(0, 10) ??
-    (isDemo() ? "2026-05-09" : new Date().toISOString().slice(0, 10));
+    (logs.find((log) => log.type === "in") ? bangkokDateKey(logs.find((log) => log.type === "in")!.timestamp) : undefined) ??
+    (isDemo() ? "2026-05-09" : bangkokDateKey());
   for (let i = days - 1; i >= 0; i--) {
     const d = new Date(`${anchor}T00:00:00Z`);
     d.setUTCDate(d.getUTCDate() - i);
     const dateStr = d.toISOString().slice(0, 10);
-    const dayLogs = logs.filter((l) => l.timestamp.startsWith(dateStr) && l.type === "in");
+    const dayLogs = logs.filter((l) => bangkokDateKey(l.timestamp) === dateStr && l.type === "in");
     const present = new Set(dayLogs.map((l) => l.employee_id)).size;
     const late = dayLogs.filter((l) => l.status === "late").length;
     const absent = Math.max(0, employees - present);
@@ -2664,7 +2676,7 @@ export async function getActiveSsoConfig(
   country = "TH",
   asOf: Date = new Date(),
 ): Promise<SocialSecurityConfig | undefined> {
-  const day = asOf.toISOString().slice(0, 10);
+  const day = bangkokDateKey(asOf);
   if (isDemo()) {
     return SOCIAL_SECURITY_CONFIGS.find(
       (c) =>
@@ -3002,4 +3014,29 @@ export async function hasWorkforceAssistantResponse(
     .eq("openai_response_id", responseId);
   if (error) throw new Error(`hasWorkforceAssistantResponse: ${error.message}`);
   return Number(count ?? 0) > 0;
+}
+
+export type AIDataRpcName = "ai_chat_get_session" | "ai_chat_begin_turn" | "ai_chat_finish_turn" | "execute_ai_readonly_query" | "ai_agent_scope";
+
+export class AIDataRpcError extends Error {
+  constructor(readonly code: string) {
+    super("The AI data operation could not complete.");
+    this.name = "AIDataRpcError";
+  }
+}
+
+/** v9 server-only RPC boundary. Model text is validated in ai/sql-policy first;
+ * the query RPC independently scopes rows and executes under a restricted role.
+ * Conversation callers branch on isDemoMode() before using this adapter. */
+export async function callAIDataRpc<T>(
+  name: AIDataRpcName,
+  args: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (isDemo()) throw new AIDataRpcError("demo_mode");
+  let query = supabaseAdmin().rpc(name, args);
+  if (signal) query = query.abortSignal(signal);
+  const { data, error } = await query;
+  if (error) throw new AIDataRpcError(error.code);
+  return data as T;
 }

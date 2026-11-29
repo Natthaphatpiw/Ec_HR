@@ -285,25 +285,31 @@ function PayslipCard({ payroll }: { payroll: PayrollPresentation }) {
           </div>
         </div>
 
-        {payroll.payslipPdfUrl ? (
-          <div className="grid grid-cols-2 gap-2">
-            <Button asChild variant="outline">
-              <a href={payroll.payslipPdfUrl} target="_blank" rel="noopener noreferrer">
-                <FileText className="h-3.5 w-3.5" />
-                เปิด PDF
-              </a>
-            </Button>
-            <Button asChild>
-              <a href={payroll.payslipPdfUrl} download>
-                <Download className="h-3.5 w-3.5" />
-                ดาวน์โหลด
-              </a>
-            </Button>
-          </div>
-        ) : (
-          <div className="rounded-md bg-navy-50 px-3 py-2 text-center text-xs text-navy-500">
-            งวดนี้ยังไม่ได้แนบไฟล์ PDF
-          </div>
+        <div className="grid grid-cols-2 gap-2">
+          <Button asChild variant="outline">
+            <a
+              href={`/api/payslips/${encodeURIComponent(payroll.id)}/pdf`}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <FileText className="h-3.5 w-3.5" />
+              เปิด PDF
+            </a>
+          </Button>
+          <Button asChild>
+            <a
+              href={`/api/payslips/${encodeURIComponent(payroll.id)}/pdf?download=1`}
+              download
+            >
+              <Download className="h-3.5 w-3.5" />
+              ดาวน์โหลด
+            </a>
+          </Button>
+        </div>
+        {payroll.payslipPdfUrl && (
+          <p className="text-center text-[11px] text-navy-500">
+            ระบบสร้าง PDF จากผลเงินเดือนล่าสุด โดยยังคงเก็บลิงก์ไฟล์ที่ฝ่ายบุคคลแนบไว้ในฐานข้อมูล
+          </p>
         )}
       </CardContent>
     </Card>

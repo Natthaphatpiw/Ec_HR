@@ -1,7 +1,7 @@
 const encoder = new TextEncoder();
 
-export type SessionPurpose = "dashboard" | "liff";
-export type SessionRole = "owner" | "liff";
+export type SessionPurpose = "dashboard" | "liff" | "line-login";
+export type SessionRole = "owner" | "member" | "liff" | "oauth";
 
 export interface SignedSessionPayload {
   sub: string;
@@ -9,6 +9,11 @@ export interface SignedSessionPayload {
   role: SessionRole;
   iat: number;
   exp: number;
+  orgId?: string;
+  nonce?: string;
+  codeVerifier?: string;
+  nextPath?: string;
+  loginSessionId?: string;
 }
 
 function encodeBase64Url(bytes: Uint8Array): string {
@@ -52,6 +57,11 @@ export async function createSignedSession(
     role: input.role,
     iat: now,
     exp: now + input.expiresInSeconds,
+    ...(input.orgId ? { orgId: input.orgId } : {}),
+    ...(input.nonce ? { nonce: input.nonce } : {}),
+    ...(input.codeVerifier ? { codeVerifier: input.codeVerifier } : {}),
+    ...(input.nextPath ? { nextPath: input.nextPath } : {}),
+    ...(input.loginSessionId ? { loginSessionId: input.loginSessionId } : {}),
   };
   const encodedPayload = encodeBase64Url(encoder.encode(JSON.stringify(payload)));
   const key = await importHmacKey(secret, ["sign"]);
@@ -92,7 +102,7 @@ export async function verifySignedSession(
       payload.sub.length === 0 ||
       payload.sub.length > 255 ||
       payload.purpose !== expectedPurpose ||
-      (payload.role !== "owner" && payload.role !== "liff") ||
+      !["owner", "member", "liff", "oauth"].includes(payload.role ?? "") ||
       !Number.isInteger(payload.iat) ||
       !Number.isInteger(payload.exp) ||
       (payload.iat as number) > now + 60 ||
@@ -100,6 +110,23 @@ export async function verifySignedSession(
     ) {
       return null;
     }
+
+    if (payload.purpose === "dashboard" && payload.role !== "owner" && payload.role !== "member") return null;
+    if (payload.purpose === "liff" && payload.role !== "liff") return null;
+    if (payload.purpose === "line-login" && payload.role !== "oauth") return null;
+    if (payload.role === "member" && (
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(payload.sub) ||
+      typeof payload.orgId !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(payload.orgId)
+    )) return null;
+    if (payload.loginSessionId !== undefined && (
+      payload.role !== "member" || typeof payload.loginSessionId !== "string" || !/^[a-f0-9]{64}$/.test(payload.loginSessionId)
+    )) return null;
+    if (payload.role === "oauth" && (
+      typeof payload.nonce !== "string" || !/^[a-f0-9]{32,64}$/.test(payload.nonce) ||
+      typeof payload.codeVerifier !== "string" || !/^[A-Za-z0-9_-]{43,128}$/.test(payload.codeVerifier) ||
+      typeof payload.nextPath !== "string" || payload.nextPath.length > 512
+    )) return null;
 
     return payload as SignedSessionPayload;
   } catch {

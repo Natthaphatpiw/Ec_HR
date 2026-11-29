@@ -1,7 +1,9 @@
 import { WorkforceAssistantChat } from "@/components/dashboard/workforce-assistant";
 import { DashboardTopbar } from "@/components/dashboard/topbar";
+import { requireDashboardAccess } from "@/lib/dashboard-access";
 
-export default function AiAssistantPage() {
+export default async function AiAssistantPage() {
+  await requireDashboardAccess();
   return (
     <>
       <DashboardTopbar

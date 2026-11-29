@@ -1,15 +1,15 @@
 import "server-only";
 
 import {
-  getDefaultOrganizationId,
   getEmployeeByLineId,
   getOrganizationById,
-  isDemoMode,
   listTeamForSupervisor,
+  getOrgTrialStatus,
 } from "@/lib/data";
-import { getDashboardOrganizationId } from "@/lib/dashboard-auth-config";
-import { getDashboardOwnerSession } from "@/lib/dashboard-session";
-import { shouldUseDemoWorkforceSource } from "@/lib/demo-workforce";
+import { cookies } from "next/headers";
+import { DASHBOARD_SESSION_COOKIE } from "@/lib/dashboard-auth-config";
+import { getDashboardAccess } from "@/lib/dashboard-access";
+
 import { getLiffUserIdFromCookie } from "@/lib/liff-session";
 import type { Employee } from "@/lib/types";
 
@@ -20,6 +20,7 @@ export interface AnalyticsAccess {
   employeeIds?: string[];
   scope: "organization" | "team";
   readOnlyDemo: boolean;
+  canViewPayroll: boolean;
 }
 
 export interface AnalyticsAccessDenied {
@@ -27,37 +28,25 @@ export interface AnalyticsAccessDenied {
   reason: "not_authenticated" | "inactive" | "forbidden" | "organization_not_found";
 }
 
-export async function resolveAnalyticsAccess(): Promise<AnalyticsAccess | AnalyticsAccessDenied> {
-  const dashboardSession = await getDashboardOwnerSession();
-  if (dashboardSession) {
-    const orgId = getDashboardOrganizationId() ?? getDefaultOrganizationId();
-    if (shouldUseDemoWorkforceSource(orgId)) {
-      return {
-        ok: true,
-        orgId,
-        employee: null,
-        scope: "organization",
-        readOnlyDemo: true,
-      };
-    }
-    const organization = await getOrganizationById(orgId);
-    if (!organization) return { ok: false, reason: "organization_not_found" };
-    return {
-      ok: true,
-      orgId: organization.id,
-      employee: null,
-      scope: "organization",
-      readOnlyDemo: false,
-    };
+export async function resolveAnalyticsAccess(options: { channel?: "web" | "liff" } = {}): Promise<AnalyticsAccess | AnalyticsAccessDenied> {
+  const dashboard = options.channel === "liff" ? null : await getDashboardAccess();
+  if (dashboard && dashboard.source !== "demo") {
+    return { ok: true, orgId: dashboard.orgId, employee: dashboard.actor,
+      employeeIds: dashboard.employeeIds, scope: dashboard.scope,
+      readOnlyDemo: dashboard.readOnlyDemo, canViewPayroll: dashboard.canViewPayroll };
+  }
+  if (options.channel !== "liff" && !dashboard && (await cookies()).get(DASHBOARD_SESSION_COOKIE)?.value) {
+    return { ok: false, reason: "not_authenticated" };
   }
 
-  const lineUserId = await getLiffUserIdFromCookie();
+  const lineUserId = options.channel === "liff" ? await getLiffUserIdFromCookie() : undefined;
   if (lineUserId) {
     const employee = await getEmployeeByLineId(lineUserId);
     if (!employee) return { ok: false, reason: "not_authenticated" };
     if (employee.account_status !== "active") return { ok: false, reason: "inactive" };
     const organization = await getOrganizationById(employee.org_id);
     if (!organization) return { ok: false, reason: "organization_not_found" };
+    if (!organization.is_active || !(await getOrgTrialStatus(organization.id)).ok) return { ok: false, reason: "inactive" };
     if (
       organization.owner_employee_id !== employee.id &&
       !employee.is_supervisor &&
@@ -79,6 +68,7 @@ export async function resolveAnalyticsAccess(): Promise<AnalyticsAccess | Analyt
         employee,
         scope: "organization",
         readOnlyDemo: false,
+        canViewPayroll: true,
       };
     }
 
@@ -90,33 +80,13 @@ export async function resolveAnalyticsAccess(): Promise<AnalyticsAccess | Analyt
       employeeIds: team.map((member) => member.id),
       scope: "team",
       readOnlyDemo: false,
+      canViewPayroll: false,
     };
   }
 
-  if (isDemoMode()) {
-    return {
-      ok: true,
-      orgId: getDefaultOrganizationId(),
-      employee: null,
-      scope: "organization",
-      readOnlyDemo: false,
-    };
+  if (dashboard?.source === "demo") {
+    return { ok: true, orgId: dashboard.orgId, employee: null, scope: "organization",
+      readOnlyDemo: dashboard.readOnlyDemo, canViewPayroll: dashboard.canViewPayroll };
   }
-
-  // Explicit sales-demo escape hatch for the existing unauthenticated web
-  // dashboard. It is opt-in and read-only; production tenants should use a
-  // verified admin identity before enabling exports or mutations.
-  if (process.env.DASHBOARD_ANALYTICS_DEMO === "true" && process.env.DASHBOARD_ORG_ID) {
-    const organization = await getOrganizationById(process.env.DASHBOARD_ORG_ID);
-    if (!organization) return { ok: false, reason: "organization_not_found" };
-    return {
-      ok: true,
-      orgId: organization.id,
-      employee: null,
-      scope: "organization",
-      readOnlyDemo: true,
-    };
-  }
-
   return { ok: false, reason: "not_authenticated" };
 }

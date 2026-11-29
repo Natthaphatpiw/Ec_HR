@@ -1,6 +1,15 @@
 export const DASHBOARD_SESSION_COOKIE = "ec_aihr_dashboard_session";
 export const DASHBOARD_SESSION_MAX_AGE_SECONDS = 8 * 60 * 60;
 
+export function getDashboardSessionSecret(): string | undefined {
+  const secret = process.env.DASHBOARD_SESSION_SECRET;
+  if (secret && secret.length >= 32) return secret;
+  if (process.env.NODE_ENV !== "production" && process.env.DEMO_MODE === "true") {
+    return "ec-aihr-local-dashboard-demo-signing-key";
+  }
+  return undefined;
+}
+
 export type DashboardAuthState =
   | { status: "disabled" }
   | { status: "misconfigured" }

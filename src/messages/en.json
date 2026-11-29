@@ -79,7 +79,7 @@
       },
       "card3": {
         "title": "AI Assistant built in",
-        "desc": "Workers and HR ask questions in LINE chat. The Mastra-powered agent answers from real data — leave balance, payslip, schedule, anything."
+        "desc": "Ask about work records in LINE. The AI assistant queries authorized organization or team data and supports follow-up questions."
       }
     },
     "features": {
@@ -107,7 +107,7 @@
       },
       "ai": {
         "title": "EC AIHR Assistant",
-        "desc": "Claude-powered agent reads live data: \"Who is late today?\", \"Generate May payroll\", \"Suggest schedule for next week\"."
+        "desc": "Summarize attendance, leave, overtime and schedules from recorded data within your authorized scope."
       }
     },
     "how": {

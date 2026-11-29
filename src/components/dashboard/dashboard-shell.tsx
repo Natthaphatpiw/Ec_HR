@@ -17,6 +17,16 @@ interface DashboardNavigationState {
   toggleCollapsed: () => void;
   openMobile: () => void;
   closeMobile: () => void;
+  identity: DashboardIdentity;
+}
+
+export interface DashboardIdentity {
+  displayName: string;
+  organizationName: string;
+  scope: "organization" | "team";
+  canViewPayroll: boolean;
+  canManageOrganization: boolean;
+  readOnlyDemo: boolean;
 }
 
 const DashboardNavigationContext = createContext<DashboardNavigationState | null>(null);
@@ -28,7 +38,7 @@ export function useDashboardNavigation(): DashboardNavigationState {
   return context;
 }
 
-export function DashboardShell({ children }: { children: ReactNode }) {
+export function DashboardShell({ children, identity }: { children: ReactNode; identity: DashboardIdentity }) {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
 
@@ -61,17 +71,19 @@ export function DashboardShell({ children }: { children: ReactNode }) {
       toggleCollapsed: () => setCollapsed((current) => !current),
       openMobile: () => setMobileOpen(true),
       closeMobile: () => setMobileOpen(false),
+      identity,
     }),
-    [collapsed, mobileOpen],
+    [collapsed, mobileOpen, identity],
   );
 
   return (
     <DashboardNavigationContext.Provider value={navigation}>
-      <div className="flex min-h-screen bg-navy-50/60">
+      <div className="flex min-h-screen bg-white">
         <DashboardSidebar
           collapsed={collapsed}
           mobileOpen={mobileOpen}
           onMobileClose={() => setMobileOpen(false)}
+          identity={identity}
         />
         <div className="flex min-w-0 flex-1 flex-col">{children}</div>
         <WorkforceAssistantLauncher />

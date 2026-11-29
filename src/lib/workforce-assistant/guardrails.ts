@@ -94,7 +94,9 @@ function normalizeIdentity(value: string): string {
     .trim();
 }
 
-function employeeIdentities(context: WorkforceAssistantContext): {
+type IdentityEvidenceContext = Pick<WorkforceAssistantContext, "observedEmployeeAttendance" | "requestedDailyRoster" | "organization">;
+
+function employeeIdentities(context: IdentityEvidenceContext): {
   codes: Set<string>;
   names: Set<string>;
   contextualEntities: Set<string>;
@@ -144,7 +146,7 @@ function containsOnlyKnownIdentity(
 
 function hasUnknownEmployeeReference(
   output: WorkforceAssistantOutput,
-  context: WorkforceAssistantContext,
+  context: IdentityEvidenceContext,
 ): boolean {
   const { codes, names, contextualEntities } = employeeIdentities(context);
   let unknown = false;
@@ -231,6 +233,12 @@ function hasUnknownEmployeeReference(
     "thailand",
     "timing",
     "workforce",
+    "assistant", "summary", "overview", "analysis", "overtime", "leave",
+    "requests", "request", "schedule", "employees", "departments", "department",
+    "payroll", "salary", "gross", "net", "hours", "status", "pending", "rejected",
+    "monthly", "company", "start", "new", "chat", "openai", "capabilities",
+    "january", "february", "march", "april", "may", "june", "july", "august",
+    "september", "october", "november", "december",
   ]);
   const titleCaseSequence = /\b([A-Z][a-z]+(?:[-'][A-Z]?[a-z]+)?(?:\s+[A-Z][a-z]+(?:[-'][A-Z]?[a-z]+)?){1,3})\b/g;
   for (const match of narrativeWithoutKnownEntities.matchAll(titleCaseSequence)) {
@@ -741,5 +749,147 @@ export function validateWorkforceAssistantOutput(
   if (semanticMismatches.metric) reasons.add("metric_value_mismatch");
   if (semanticMismatches.employee) reasons.add("employee_metric_mismatch");
 
+  return { safe: reasons.size === 0, reasons: [...reasons] };
+}
+
+export interface WorkforceSqlEvidence {
+  rows: Array<Record<string, unknown>>;
+  rowCount: number;
+  truncated: boolean;
+  source: string;
+}
+
+/** Arbitrary SQL reports are checked against their query rows, not an unrelated KPI window. */
+export function validateWorkforceSqlOutput(
+  output: WorkforceAssistantOutput,
+  evidence: WorkforceSqlEvidence[],
+  clock: { currentDate: string; timezone: string; requestedPeriod?: { startDate: string; endDate: string } },
+): WorkforceAssistantGuardrailResult {
+  const reasons = new Set<WorkforceAssistantGuardrailReason>();
+  const texts: string[] = [];
+  walk(output, { text: (value) => texts.push(value) });
+  if (JUDGMENT_PATTERNS.some((pattern) => pattern.test(texts.join("\n")))) {
+    reasons.add("judgmental_language");
+  }
+  const allowed = new Set<string>();
+  const codes = new Set<string>();
+  const names = new Set<string>();
+  const columnNumbers = new Map<string, Set<string>>();
+  const semanticNumbers = new Map<AttendanceMetricKey, Set<string>>();
+  const keyOf = (value: string) => value.normalize("NFKC").toLowerCase().replace(/[\s_-]+/g, "");
+  walk({ evidence, clock }, {
+    number(value) { const key = canonicalNumber(value); if (key) allowed.add(key); },
+    text(value) {
+      for (const token of numericTokens(value)) {
+        const key = canonicalNumber(token); if (key) allowed.add(key);
+      }
+      for (const match of value.matchAll(EMPLOYEE_CODE_PATTERN)) codes.add(match[0].toUpperCase());
+    },
+  });
+  for (const result of evidence) {
+    for (const row of result.rows) {
+      for (const [column, value] of Object.entries(row)) {
+        if (typeof value === "string") names.add(normalizeIdentity(value));
+        if (typeof value === "number" || (typeof value === "string" && /^[-+]?\d+(?:\.\d+)?$/.test(value))) {
+          const key = canonicalNumber(value);
+          if (!key) continue;
+          const values = columnNumbers.get(keyOf(column)) ?? new Set<string>();
+          values.add(key);
+          columnNumbers.set(keyOf(column), values);
+          const metric = metricKeyFromText(column.replaceAll("_", " "));
+          if (metric) {
+            const semanticValues = semanticNumbers.get(metric) ?? new Set<string>();
+            semanticValues.add(key);
+            semanticNumbers.set(metric, semanticValues);
+          }
+        }
+      }
+    }
+  }
+  walk(output, {
+    number(value) {
+      const key = canonicalNumber(value);
+      if (!key || !allowed.has(key)) reasons.add("number_outside_context");
+    },
+    text(value) {
+      for (const token of numericTokens(value)) {
+        const key = canonicalNumber(token);
+        if (!key || !allowed.has(key)) reasons.add("number_outside_context");
+      }
+      for (const match of value.matchAll(EMPLOYEE_CODE_PATTERN)) {
+        if (!codes.has(match[0].toUpperCase())) reasons.add("employee_outside_context");
+      }
+    },
+  });
+  // Catch close numeric/metric swaps even when both numbers exist somewhere in the rows.
+  const narratives = [output.answer, output.report.summary,
+    ...output.report.insights.flatMap((insight) => [insight.title, insight.detail])];
+  for (const text of narratives) {
+    const metrics = metricOccurrences(text);
+    const excluded = excludedNumericRanges(text);
+    for (const match of text.matchAll(NUMBER_PATTERN)) {
+      const start = match.index;
+      const end = start + match[0].length;
+      if (excluded.some((range) => start >= range.start && end <= range.end)) continue;
+      const nearest = metrics.map((metric) => ({ metric, distance: intervalDistance(start, end, metric.start, metric.end) }))
+        .sort((left, right) => left.distance - right.distance)[0];
+      if (nearest && nearest.distance <= 12) {
+        const expected = semanticNumbers.get(nearest.metric.key);
+        const number = canonicalNumber(match[0]);
+        if (expected && (!number || !expected.has(number))) reasons.add("metric_value_mismatch");
+      }
+    }
+  }
+  for (const metric of output.report.metrics) {
+    if (!columnNumbers.get(keyOf(metric.label))?.has(canonicalNumber(metric.value) ?? "")) {
+      reasons.add("metric_value_mismatch");
+    }
+  }
+  for (const chart of output.report.charts) {
+    for (const series of chart.series) {
+      const values = columnNumbers.get(keyOf(series.name));
+      if (series.values.some((value) => !values?.has(canonicalNumber(value) ?? ""))) {
+        reasons.add("metric_value_mismatch");
+      }
+      for (const [index, value] of series.values.entries()) {
+        const label = chart.labels[index];
+        const backedByPoint = evidence.some((result) => result.rows.some((row) =>
+          Object.values(row).some((cell) => String(cell ?? "") === label) &&
+          Object.entries(row).some(([column, cell]) => keyOf(column) === keyOf(series.name) &&
+            canonicalNumber(typeof cell === "number" ? cell : String(cell)) === canonicalNumber(value)),
+        ));
+        if (!backedByPoint) reasons.add("metric_value_mismatch");
+      }
+    }
+  }
+  const identityColumns = output.report.table.columns.flatMap((column, index) =>
+    /(?:name|employee|ชื่อ|พนักงาน|姓名|员工)/i.test(column) ? [index] : [],
+  );
+  for (const row of output.report.table.rows) {
+    for (const index of identityColumns) {
+      if (row[index] && !containsOnlyKnownIdentity(row[index], names, codes)) {
+        reasons.add("employee_outside_context");
+      }
+    }
+    const backedByRow = evidence.some((result) => result.rows.some((sourceRow) =>
+      output.report.table.columns.every((column, index) => {
+        const sourceKey = Object.keys(sourceRow).find((key) => keyOf(key) === keyOf(column));
+        return sourceKey !== undefined && String(sourceRow[sourceKey] ?? "") === (row[index] ?? "");
+      }),
+    ));
+    if (!backedByRow) reasons.add("metric_value_mismatch");
+  }
+  const identityContext: IdentityEvidenceContext = {
+    observedEmployeeAttendance: [],
+    requestedDailyRoster: evidence.flatMap((result) => result.rows).flatMap((row) =>
+      Object.entries(row).filter(([, value]) => typeof value === "string").map(([column, value]) => ({
+        employeeCode: /(?:code|รหัส)/i.test(column) ? String(value) : "",
+        name: /(?:name|employee|ชื่อ|พนักงาน|姓名|员工)/i.test(column) ? String(value) : "",
+        department: String(value),
+      })),
+    ),
+    organization: { id: "", name: "", timezone: clock.timezone },
+  };
+  if (hasUnknownEmployeeReference(output, identityContext)) reasons.add("employee_outside_context");
   return { safe: reasons.size === 0, reasons: [...reasons] };
 }

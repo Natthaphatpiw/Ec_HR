@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { logoutAction } from "@/app/login/actions";
 import { AiMark } from "@/components/dashboard/ai-mark";
+import type { DashboardIdentity } from "@/components/dashboard/dashboard-shell";
 import { BrandMark } from "@/components/brand-mark";
 import { LanguageSwitcher } from "@/components/language-switcher";
 import { Button } from "@/components/ui/button";
@@ -27,12 +28,14 @@ interface DashboardSidebarProps {
   collapsed: boolean;
   mobileOpen: boolean;
   onMobileClose: () => void;
+  identity: DashboardIdentity;
 }
 
 export function DashboardSidebar({
   collapsed,
   mobileOpen,
   onMobileClose,
+  identity,
 }: DashboardSidebarProps) {
   const pathname = usePathname();
   const t = useTranslations("nav");
@@ -43,10 +46,10 @@ export function DashboardSidebar({
     { href: "/dashboard/shifts", label: t("shifts"), icon: CalendarRange },
     { href: "/dashboard/employees", label: t("employees"), icon: Users },
     { href: "/dashboard/leave", label: t("leave"), icon: ClipboardCheck },
-    { href: "/dashboard/payroll", label: t("payroll"), icon: Receipt },
+    ...(identity.canViewPayroll ? [{ href: "/dashboard/payroll", label: t("payroll"), icon: Receipt }] : []),
     { href: "/dashboard/analytics", label: t("analytics"), icon: BarChart3 },
     { href: "/dashboard/ai-assistant", label: t("aiAssistant"), ai: true },
-    { href: "/dashboard/settings", label: t("settings"), icon: Settings },
+    ...(identity.scope === "organization" ? [{ href: "/dashboard/settings", label: t("settings"), icon: Settings }] : []),
   ];
 
   const navigation = (compact: boolean, closeAfterNavigate = false, mobile = false) => (
@@ -54,7 +57,11 @@ export function DashboardSidebar({
       <nav className="flex-1 overflow-y-auto px-3 py-4">
         {!compact && (
           <div className="mb-2 px-3 text-[10px] font-semibold uppercase tracking-[0.16em] text-navy-400">
-            Workspace
+            <p className="truncate text-navy-700">{identity.organizationName}</p>
+            <p className="mt-1 normal-case tracking-normal">
+              {identity.scope === "team" ? "ข้อมูลทีมของคุณ" : "ข้อมูลทั้งองค์กร"}
+              {identity.readOnlyDemo && " · อ่านอย่างเดียว"}
+            </p>
           </div>
         )}
         <ul className="space-y-1">
@@ -115,7 +122,7 @@ export function DashboardSidebar({
               <div className="text-xs font-semibold text-navy-900">ผู้ช่วยงานบุคคล</div>
             </div>
             <p className="mt-2 text-[11px] leading-relaxed text-navy-600">
-              ค้นข้อมูล สรุปแนวโน้ม และสร้างรายงานองค์กรได้ในที่เดียว
+              ค้นข้อมูล สรุปแนวโน้ม และสร้างรายงานในขอบเขตที่คุณดูแล
             </p>
           </div>
         </div>

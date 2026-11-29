@@ -48,20 +48,22 @@ interface WorkforceAssistantSession {
   sending: boolean;
   send: (message?: string) => Promise<void>;
   stop: () => void;
-  newChat: () => void;
+  newChat: () => Promise<void>;
+  hydrating: boolean;
+  progress: string;
 }
 
 const INITIAL_MESSAGE: ChatMessage = {
   id: "workforce-welcome",
   role: "assistant",
   content:
-    "ถามเรื่องข้อมูลการมาทำงาน การลา OT เงินเดือน หรือภาพรวมกำลังคนได้ ระบบจะตอบจากข้อมูลในขอบเขตองค์กรของคุณ และสามารถสร้างรายงานพร้อมกราฟให้เปิดดูต่อได้",
+    "ถามข้อมูลการมาทำงาน การลา OT และตารางงานของบริษัทหรือทีมตามสิทธิ์ของคุณได้ ผู้มีสิทธิ์ระดับองค์กรถามข้อมูลเงินเดือนที่บันทึกไว้ได้ด้วย พร้อมรายงานและกราฟสำหรับคำตอบที่มีข้อมูลรองรับ",
 };
 
 const SUGGESTIONS = [
   "วันนี้ใครมาสายบ้าง",
   "สรุปการมาทำงานย้อนหลัง 7 วัน",
-  "เดือนนี้มีรายการขาดงานและลางานเท่าไร",
+  "เดือนนี้มีคำขอลาแต่ละสถานะเท่าไร",
   "เปรียบเทียบอัตราการมาทำงานแต่ละแผนก",
 ];
 
@@ -83,128 +85,122 @@ export function WorkforceAssistantProvider({
   const [messages, setMessages] = useState<ChatMessage[]>([INITIAL_MESSAGE]);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
-  const previousResponseIdRef = useRef<string | null>(null);
-  const continuationTokenRef = useRef<string | null>(null);
+  const [hydrating, setHydrating] = useState(true);
+  const [progress, setProgress] = useState("");
+  const sessionIdRef = useRef<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const retryRef = useRef<{ message: string; requestId: string } | null>(null);
+  const restoreGenerationRef = useRef(0);
 
-  const stop = useCallback(() => {
-    abortRef.current?.abort();
+  const restore = useCallback(async (signal?: AbortSignal) => {
+    const generation = ++restoreGenerationRef.current;
+    const response = await fetch("/api/ai/session?channel=dashboard", { cache: "no-store", signal });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error ?? "ยังไม่สามารถโหลดประวัติแชตได้");
+    signal?.throwIfAborted();
+    if (generation !== restoreGenerationRef.current) return data.session.id as string;
+    sessionIdRef.current = data.session.id;
+    const restored: ChatMessage[] = data.messages.map((item: { role: "user" | "assistant"; content: string; reportUrl?: string; source?: "openai" | "deterministic" }) => ({
+      id: newMessageId(), role: item.role, content: item.content, reportUrl: item.reportUrl, source: item.source,
+    }));
+    setMessages([INITIAL_MESSAGE, ...restored]);
+    return data.session.id as string;
   }, []);
 
-  const newChat = useCallback(() => {
+  useEffect(() => {
+    const abort = new AbortController();
+    void restore(abort.signal).catch((error) => {
+      if (!abort.signal.aborted) toast.error(error instanceof Error ? error.message : "โหลดประวัติแชตไม่สำเร็จ");
+    }).finally(() => { if (!abort.signal.aborted) setHydrating(false); });
+    return () => { abort.abort(); abortRef.current?.abort(); };
+  }, [restore]);
+
+  useEffect(() => {
+    const refresh = () => { if (!abortRef.current && document.visibilityState === "visible") void restore().catch(() => undefined); };
+    window.addEventListener("focus", refresh);
+    window.addEventListener("storage", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => { window.removeEventListener("focus", refresh); window.removeEventListener("storage", refresh); document.removeEventListener("visibilitychange", refresh); };
+  }, [restore]);
+
+  const stop = useCallback(() => { abortRef.current?.abort(); }, []);
+  const newChat = useCallback(async () => {
     abortRef.current?.abort();
     abortRef.current = null;
-    previousResponseIdRef.current = null;
-    continuationTokenRef.current = null;
-    setMessages([INITIAL_MESSAGE]);
-    setInput("");
+    restoreGenerationRef.current += 1;
     setSending(false);
+    setHydrating(true);
+    try {
+      const response = await fetch("/api/ai/session?channel=dashboard", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "reset" }) });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error ?? "เริ่มแชตใหม่ไม่สำเร็จ");
+      sessionIdRef.current = data.session.id;
+      retryRef.current = null;
+      setMessages([INITIAL_MESSAGE]); setInput(""); setSending(false); setProgress("");
+      try { localStorage.setItem("ec-aihr-chat-sync", String(Date.now())); } catch { /* Browser storage is optional. */ }
+    } catch (error) { toast.error(error instanceof Error ? error.message : "เริ่มแชตใหม่ไม่สำเร็จ"); }
+    finally { setHydrating(false); }
   }, []);
 
-  const send = useCallback(
-    async (suggestedMessage?: string) => {
-      const message = (suggestedMessage ?? input).trim();
-      if (!message || sending) return;
-
-      const userId = newMessageId();
-      const assistantId = newMessageId();
-      const abortController = new AbortController();
-      abortRef.current = abortController;
+  const send = useCallback(async (suggestedMessage?: string) => {
+    const message = (suggestedMessage ?? input).trim();
+    if (!message || sending || hydrating || abortRef.current) return;
+    const abort = new AbortController();
+    abortRef.current = abort;
+    setSending(true); setProgress("กำลังค้นข้อมูลที่คุณมีสิทธิ์ดู");
+    const requestId = retryRef.current?.message === message ? retryRef.current.requestId : newMessageId();
+    retryRef.current = { message, requestId };
+    const assistantId = newMessageId();
+    const updateAssistant = (update: (current: ChatMessage) => ChatMessage) => setMessages((current) => current.map((item) => item.id === assistantId ? update(item) : item));
+    try {
+      const initialSessionId = await restore(abort.signal);
+      abort.signal.throwIfAborted();
       setInput("");
-      setSending(true);
-      setMessages((current) => [
-        ...current,
-        { id: userId, role: "user", content: message },
-        { id: assistantId, role: "assistant", content: "" },
-      ]);
-
-      function updateAssistant(update: (current: ChatMessage) => ChatMessage) {
-        setMessages((current) =>
-          current.map((item) => (item.id === assistantId ? update(item) : item)),
-        );
+      setMessages((current) => [...current, { id: newMessageId(), role: "user", content: message }, { id: assistantId, role: "assistant", content: "" }]);
+      const response = await fetch("/api/workforce-assistant", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message, requestId }), signal: abort.signal });
+      if (!response.ok) { const error = await response.json().catch(() => null); throw new Error(error?.error ?? "ส่งข้อความไม่สำเร็จ"); }
+      if (!response.body) throw new Error("Streaming response is unavailable.");
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let receivedDone = false;
+      let changedSession = false;
+      const applyEvent = (event: WorkforceAssistantStreamEvent) => {
+        if (event.type === "status") setProgress({ querying: "กำลังค้นข้อมูลที่คุณมีสิทธิ์ดู", repairing: "กำลังตรวจและปรับการค้นข้อมูล", answering: "กำลังสรุปข้อมูล" }[event.status]);
+        else if (event.type === "delta") updateAssistant((current) => ({ ...current, content: current.content + event.delta }));
+        else if (event.type === "done") {
+          receivedDone = true;
+          changedSession = Boolean(event.sessionId && event.sessionId !== initialSessionId);
+          sessionIdRef.current = event.sessionId ?? initialSessionId;
+          updateAssistant((current) => ({ ...current, content: event.answer, reportUrl: event.reportUrl ?? undefined, source: event.source }));
+          retryRef.current = null;
+        } else if (event.type === "error") throw new Error(event.message);
+      };
+      while (true) {
+        const { value, done } = await reader.read();
+        buffer += decoder.decode(value, { stream: !done });
+        const lines = buffer.split("\n"); buffer = lines.pop() ?? "";
+        for (const line of lines) if (line.trim()) applyEvent(JSON.parse(line) as WorkforceAssistantStreamEvent);
+        if (done) break;
       }
-
-      try {
-        const response = await fetch("/api/workforce-assistant", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            message,
-            previousResponseId: previousResponseIdRef.current,
-            continuationToken: continuationTokenRef.current,
-          }),
-          signal: abortController.signal,
-        });
-        if (!response.ok) {
-          const error = (await response.json().catch(() => null)) as { error?: string } | null;
-          throw new Error(error?.error ?? "Workforce assistant request failed.");
-        }
-        if (!response.body) throw new Error("Streaming response is unavailable.");
-
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        let receivedDone = false;
-
-        const applyEvent = (event: WorkforceAssistantStreamEvent) => {
-          if (event.type === "delta") {
-            updateAssistant((current) => ({ ...current, content: current.content + event.delta }));
-          } else if (event.type === "done") {
-            receivedDone = true;
-            previousResponseIdRef.current = event.responseId;
-            continuationTokenRef.current = event.continuationToken;
-            updateAssistant((current) => ({
-              ...current,
-              content: event.answer,
-              reportUrl: event.reportUrl ?? undefined,
-              source: event.source,
-            }));
-          } else if (event.type === "error") {
-            throw new Error(event.message);
-          }
-        };
-
-        while (true) {
-          const { value, done } = await reader.read();
-          buffer += decoder.decode(value, { stream: !done });
-          const lines = buffer.split("\n");
-          buffer = lines.pop() ?? "";
-          for (const line of lines) {
-            if (line.trim()) applyEvent(JSON.parse(line) as WorkforceAssistantStreamEvent);
-          }
-          if (done) break;
-        }
-        if (buffer.trim()) applyEvent(JSON.parse(buffer) as WorkforceAssistantStreamEvent);
-        if (!receivedDone) {
-          throw new Error("Workforce assistant stream ended before completion.");
-        }
-      } catch (error) {
-        if (abortController.signal.aborted) {
-          updateAssistant((current) => ({
-            ...current,
-            content: current.content || "หยุดการตอบแล้ว",
-            stopped: true,
-          }));
-        } else {
-          const message = error instanceof Error ? error.message : "Workforce assistant failed.";
-          updateAssistant((current) => ({
-            ...current,
-            content: current.content || "ไม่สามารถตอบคำถามนี้ได้ กรุณาลองใหม่อีกครั้ง",
-          }));
-          toast.error(message);
-        }
-      } finally {
-        if (abortRef.current === abortController) abortRef.current = null;
-        setSending(false);
+      if (buffer.trim()) applyEvent(JSON.parse(buffer) as WorkforceAssistantStreamEvent);
+      if (!receivedDone) throw new Error("แชตหยุดก่อนตอบเสร็จ กรุณาลองใหม่");
+      if (changedSession) await restore(abort.signal);
+      try { localStorage.setItem("ec-aihr-chat-sync", String(Date.now())); } catch { /* Browser storage is optional. */ }
+    } catch (error) {
+      if (abort.signal.aborted) updateAssistant((current) => ({ ...current, content: current.content || "หยุดการตอบแล้ว", stopped: true }));
+      else {
+        toast.error(error instanceof Error ? error.message : "ตอบคำถามไม่สำเร็จ");
+        await restore().catch(() => undefined);
+        setInput(message);
       }
-    },
-    [input, sending],
-  );
+    } finally {
+      if (abortRef.current === abort) { abortRef.current = null; setSending(false); setProgress(""); }
+    }
+  }, [input, sending, hydrating, restore]);
 
-  const value = useMemo(
-    () => ({ messages, referenceDate, input, setInput, sending, send, stop, newChat }),
-    [messages, referenceDate, input, sending, send, stop, newChat],
-  );
+  const value = useMemo(() => ({ messages, referenceDate, input, setInput, sending, send, stop, newChat, hydrating, progress }),
+    [messages, referenceDate, input, sending, send, stop, newChat, hydrating, progress]);
 
   return (
     <WorkforceAssistantContext.Provider value={value}>
@@ -321,7 +317,8 @@ export function WorkforceAssistantChat({
             className="h-8 w-8"
             aria-label="เริ่มแชตใหม่"
             title="เริ่มแชตใหม่"
-            onClick={session.newChat}
+            disabled={session.hydrating}
+            onClick={() => void session.newChat()}
           >
             <Plus className="h-4 w-4" />
           </Button>
@@ -361,6 +358,7 @@ export function WorkforceAssistantChat({
         aria-relevant="additions text"
         className="min-h-0 flex-1 space-y-4 overflow-y-auto bg-navy-50/30 px-3 py-4 sm:px-4"
       >
+        {(session.hydrating || session.sending) && <p className="px-1 text-xs text-navy-500" role="status">{session.hydrating ? "กำลังโหลดประวัติแชต" : session.progress}</p>}
         {session.messages.map((message, index) => (
           <MessageBubble
             key={message.id}
@@ -411,7 +409,7 @@ export function WorkforceAssistantChat({
               วันที่อ้างอิง {formattedReferenceDate} · Asia/Bangkok
             </span>
             {session.sending ? (
-              <Button type="button" variant="destructive" size="sm" onClick={session.stop}>
+              <Button type="button" variant="outline" size="sm" onClick={session.stop}>
                 <Square className="h-3.5 w-3.5" />
                 หยุด
               </Button>
@@ -419,7 +417,7 @@ export function WorkforceAssistantChat({
               <Button
                 type="button"
                 size="sm"
-                disabled={!session.input.trim()}
+                disabled={session.hydrating || !session.input.trim()}
                 onClick={() => void session.send()}
               >
                 <ArrowUp className="h-3.5 w-3.5" />

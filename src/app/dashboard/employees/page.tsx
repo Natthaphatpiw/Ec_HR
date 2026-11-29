@@ -1,4 +1,4 @@
-import { Download, FileUp, Plus, Search } from "lucide-react";
+import { Download, Search } from "lucide-react";
 import { getTranslations } from "next-intl/server";
 import { DashboardTopbar } from "@/components/dashboard/topbar";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
@@ -14,26 +14,30 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import {
-  getDefaultOrganizationId,
-  getEmployeeName,
-  listEmployeesForOrg,
-} from "@/lib/data";
+import { getEmployeeName } from "@/lib/data";
+import { requireDashboardAccess } from "@/lib/dashboard-access";
+import { getDashboardEmployees } from "@/lib/dashboard-monitoring";
 import { formatCurrency } from "@/lib/utils";
 
-const ROLE_VARIANT: Record<string, "default" | "muted" | "info" | "success"> = {
+const ROLE_VARIANT: Record<string, "default" | "muted"> = {
   employee: "muted",
-  supervisor: "info",
+  supervisor: "default",
   hr: "default",
-  executive: "success",
+  executive: "default",
 };
 
-export default async function EmployeesPage() {
-  const orgId = getDefaultOrganizationId();
-  const [t, employees] = await Promise.all([
+export default async function EmployeesPage({ searchParams }: { searchParams: Promise<{ q?: string | string[] }> }) {
+  const access = await requireDashboardAccess();
+  const [t, scopedEmployees, params] = await Promise.all([
     getTranslations("dashboard.employees"),
-    listEmployeesForOrg(orgId),
+    getDashboardEmployees(access),
+    searchParams,
   ]);
+  const rawQuery = Array.isArray(params.q) ? params.q[0] ?? "" : params.q ?? "";
+  const query = rawQuery.trim().toLocaleLowerCase();
+  const employees = scopedEmployees.filter((employee) =>
+    !query || [employee.name_th, employee.name_en, employee.employee_code, employee.department].some((value) => value?.toLocaleLowerCase().includes(query)),
+  );
 
   return (
     <>
@@ -42,24 +46,19 @@ export default async function EmployeesPage() {
         <Card>
           <CardContent className="space-y-4 p-6">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <div className="relative max-w-sm flex-1">
+              <form action="/dashboard/employees" className="flex max-w-lg flex-1 gap-2">
+                <div className="relative flex-1">
                 <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-navy-400" />
-                <Input placeholder="Search by name, code, or department" className="pl-9" />
-              </div>
+                <Input name="q" aria-label="ค้นหาพนักงานในขอบเขตของคุณ" defaultValue={rawQuery} placeholder="Search by name, code, or department" className="pl-9" />
+                </div>
+                <Button type="submit" variant="outline" size="sm">ค้นหา</Button>
+              </form>
               <div className="flex gap-2">
-                <Button variant="outline" size="sm">
-                  <FileUp className="h-3.5 w-3.5" />
-                  {t("importCsv")}
-                </Button>
                 <Button asChild variant="outline" size="sm">
                   <a href="/api/analytics/export?dataset=employees&days=30">
                     <Download className="h-3.5 w-3.5" />
                     Export Excel
                   </a>
-                </Button>
-                <Button size="sm">
-                  <Plus className="h-3.5 w-3.5" />
-                  {t("addEmployee")}
                 </Button>
               </div>
             </div>
@@ -72,7 +71,8 @@ export default async function EmployeesPage() {
                   <TableHead>{t("department")}</TableHead>
                   <TableHead>{t("position")}</TableHead>
                   <TableHead>{t("role")}</TableHead>
-                  <TableHead>Salary</TableHead>
+                  {access.canViewPayroll && <TableHead>Salary</TableHead>}
+                  <TableHead>Account status</TableHead>
                   <TableHead>{t("lineBound")}</TableHead>
                 </TableRow>
               </TableHeader>
@@ -105,12 +105,13 @@ export default async function EmployeesPage() {
                       <TableCell>
                         <Badge variant={ROLE_VARIANT[e.role]}>{e.role}</Badge>
                       </TableCell>
-                      <TableCell className="tabular-nums text-navy-700">
+                      {access.canViewPayroll && <TableCell className="tabular-nums text-navy-700">
                         {e.base_salary ? formatCurrency(e.base_salary) : "-"}
-                      </TableCell>
+                      </TableCell>}
+                      <TableCell><Badge variant={e.account_status === "active" ? "muted" : "default"}>{e.account_status}</Badge></TableCell>
                       <TableCell>
                         {e.line_user_id ? (
-                          <Badge variant="success">{t("yes")}</Badge>
+                          <Badge variant="default">{t("yes")}</Badge>
                         ) : (
                           <Badge variant="muted">{t("no")}</Badge>
                         )}
@@ -118,6 +119,9 @@ export default async function EmployeesPage() {
                     </TableRow>
                   );
                 })}
+                {employees.length === 0 && (
+                  <TableRow><TableCell colSpan={access.canViewPayroll ? 8 : 7} className="py-8 text-center text-navy-500">ไม่พบพนักงานในขอบเขตของคุณ</TableCell></TableRow>
+                )}
               </TableBody>
             </Table>
           </CardContent>

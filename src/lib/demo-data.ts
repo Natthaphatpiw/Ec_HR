@@ -1,6 +1,8 @@
 import type {
   ActionToken,
   AIAgentInteraction,
+  DemoAIChatSession,
+  DemoAIChatTurn,
   AttendanceLog,
   ContactRequest,
   Employee,
@@ -20,6 +22,11 @@ import type {
   SocialSecurityConfig,
 } from "./types";
 import { calculateThaiPayroll } from "./payroll/thai-payroll";
+
+// Demo conversations share the existing module-local lifecycle. Production
+// conversations use v9 tables and never silently fall back to these arrays.
+export const AI_CHAT_SESSIONS: DemoAIChatSession[] = [];
+export const AI_CHAT_TURNS: DemoAIChatTurn[] = [];
 
 const ORG_ID = "11111111-1111-1111-1111-111111111111";
 const SHIFT_MORNING = "22222222-2222-2222-2222-222222222201";

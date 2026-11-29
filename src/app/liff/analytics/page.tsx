@@ -10,9 +10,9 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { resolveAnalyticsAccess } from "@/lib/analytics-access";
-import { getWorkforceAnalytics, type WorkforceAnalytics } from "@/lib/analytics";
+import type { WorkforceAnalytics } from "@/lib/analytics";
+import { loadAuthorizedWorkforceAnalytics } from "@/lib/analytics-authorized";
 import {
-  buildDemoWorkforceAnalytics,
   getDemoWorkforceDailyRoster,
   getDemoWorkforceDates,
   getDemoWorkforceEmployeeStats,
@@ -48,25 +48,15 @@ export default async function LiffAnalyticsPage({
   });
   if (!guard.ok) return guard.view;
 
-  const access = await resolveAnalyticsAccess();
+  const access = await resolveAnalyticsAccess({ channel: "liff" });
   if (!access.ok) {
     return <LiffAccessDenied title={t("title")} heading={t("accessDeniedTitle")} body={t("accessDeniedDescription")} />;
   }
 
-  const useDemoWorkforce = shouldUseDemoWorkforceSource(access.orgId);
+  const useDemoWorkforce = access.scope === "organization" && shouldUseDemoWorkforceSource(access.orgId);
   let analytics: WorkforceAnalytics;
   try {
-    analytics = useDemoWorkforce
-      ? buildDemoWorkforceAnalytics(days, {
-          orgId: access.orgId,
-          scope: access.scope,
-        })
-      : await getWorkforceAnalytics({
-          orgId: access.orgId,
-          days,
-          employeeIds: access.employeeIds,
-          scope: access.scope,
-        });
+    analytics = await loadAuthorizedWorkforceAnalytics(access, { days });
   } catch (error) {
     console.error("[analytics] LIFF failed to load", error);
     return (
@@ -153,7 +143,7 @@ export default async function LiffAnalyticsPage({
               </Button>
             ))}
           </div>
-          <AnalyticsExportMenu days={days} />
+          <AnalyticsExportMenu days={days} canViewPayroll={access.canViewPayroll} channel="liff" />
         </section>
 
         <section className="grid grid-cols-2 gap-3">
@@ -173,11 +163,9 @@ export default async function LiffAnalyticsPage({
             label={t("approvedOtHours")}
             value={t("hoursValue", { value: number.format(analytics.summary.approvedOtHours) })}
           />
-          <LiffMetricCard
-            icon={Users}
-            label={t("latestNetPayroll")}
-            value={currency.format(analytics.summary.latestNetPayroll)}
-          />
+          {access.canViewPayroll && (
+            <LiffMetricCard icon={Users} label={t("latestNetPayroll")} value={currency.format(analytics.summary.latestNetPayroll)} />
+          )}
         </section>
 
         {useDemoWorkforce && (

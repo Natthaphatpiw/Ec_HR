@@ -415,3 +415,33 @@ export interface AIAgentInteraction {
   response_source: "openai" | "deterministic" | null;
   created_at: string;
 }
+
+export interface AIChatSessionView {
+  id: string;
+  createdAt: string;
+  lastActivityAt: string;
+  expiresAt: string;
+  idleExpiresAt: string;
+}
+
+export interface DemoAIChatSession {
+  session: AIChatSessionView;
+  actorKey: string;
+  orgId: string;
+  fingerprint: string;
+  status: "active" | "closed" | "expired";
+  leaseToken: string | null;
+  leaseExpiresAt: number;
+  leaseTurnId: string | null;
+}
+
+export interface DemoAIChatTurn {
+  id: string;
+  sessionId: string;
+  requestId: string;
+  userMessage: string;
+  answer: string | null;
+  metadata: Record<string, unknown>;
+  status: "pending" | "completed" | "failed";
+  createdAt: string;
+}

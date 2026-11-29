@@ -1,6 +1,13 @@
 import { NextResponse } from "next/server";
+import {
+  AiCreditServiceUnavailableError,
+  consumeAiCredits,
+} from "@/lib/ai-credits";
 import { runAgent } from "@/lib/mastra/agent";
-import { agentScopeForLineUser } from "@/lib/mastra/scope";
+import { createHash } from "node:crypto";
+import { identityForLineUser } from "@/lib/ai/identity";
+import { openAIKey } from "@/lib/ai/config";
+import { beginChatTurn, completeChatTurn, failChatTurn, resetChatSession, type BeginChatTurnResult } from "@/lib/ai/chat-store";
 import { consumeActionToken, getEmployeeByLineId, inspectActionToken } from "@/lib/data";
 import {
   type LineEvent,
@@ -18,6 +25,7 @@ import {
 import type { ActionTokenKind } from "@/lib/types";
 
 export const runtime = "nodejs";
+export const maxDuration = 120;
 
 export async function GET() {
   return NextResponse.json({ ok: true, service: "ec-aihr.line.webhook" });
@@ -173,22 +181,71 @@ async function handleTextMessage(ev: LineEvent) {
   }
 
   // 2. Otherwise route to the AI agent, only in a one-to-one chat (never in a
-  // group or room, where others would read the answer), only for active
-  // employees of an organization in good standing, and only over data they
-  // may see.
+  // group or room, where others would read the answer) and only for active
+  // employees of an organization in good standing (identityForLineUser).
   if (ev.source?.type !== "user") return;
-  const scope = await agentScopeForLineUser(userId);
-  if (!scope) {
+  const identity = userId ? await identityForLineUser(userId) : null;
+  if (!identity) {
     await replyText(
       replyToken,
-      "ผู้ช่วย AI ใช้ได้เฉพาะพนักงานที่ได้รับอนุมัติแล้ว กรุณาลงทะเบียนผ่านลิงก์คำเชิญจากหัวหน้า หรือเปิดบริษัทใหม่ในเมนู",
+      "ผู้ช่วย AI ใช้ได้เฉพาะหัวหน้างาน HR ผู้บริหาร และเจ้าของบริษัทที่ได้รับอนุมัติแล้ว ส่วนการลงเวลา ขอลา และ OT ใช้ได้จากเมนูด้านล่าง",
     );
     return;
   }
-  const message = text.trim().slice(0, 4000);
-  if (!message) return;
-  const result = await runAgent(message, { scope, channel: "line" });
-  await replyText(replyToken, result.response);
+  if (/^(?:เริ่มแชตใหม่|เริ่มแชทใหม่|new chat|reset chat|重新开始)$/i.test(text.trim())) {
+    try {
+      await resetChatSession(identity);
+      await replyText(replyToken, "เริ่มแชตใหม่แล้ว คุณสามารถถามข้อมูลการมาทำงาน การลา OT และตารางงานตามสิทธิ์ของคุณได้");
+    } catch {
+      await replyText(replyToken, "ยังไม่สามารถเริ่มแชตใหม่ได้ กรุณาลองใหม่อีกครั้ง");
+    }
+    return;
+  }
+  const requestId = ev.message?.id ? `line:${ev.message.id}` : `line:${ev.timestamp ?? Date.now()}:${createHash("sha256").update(text).digest("hex").slice(0, 16)}`;
+  let turn: BeginChatTurnResult;
+  try {
+    if (!text.trim()) { await replyText(replyToken, "กรุณาพิมพ์คำถามที่ต้องการ"); return; }
+    turn = await beginChatTurn(identity, { requestId, message: text.trim().slice(0, 4000) });
+  } catch {
+    await replyText(replyToken, "ระบบบันทึกแชตยังไม่พร้อมใช้งาน กรุณาติดต่อผู้ดูแลและลองใหม่");
+    return;
+  }
+  if (turn.status === "busy") { await replyText(replyToken, "แชตนี้กำลังตอบข้อความอื่น กรุณารอสักครู่แล้วส่งใหม่"); return; }
+  if (turn.status === "duplicate") { await replyText(replyToken, turn.cachedAnswer); return; }
+  if (!openAIKey()) {
+    await failChatTurn(identity, turn).catch(() => undefined);
+    await replyText(replyToken, "ผู้ช่วย AI ยังไม่ได้ตั้งค่าการเชื่อมต่อ กรุณาติดต่อผู้ดูแล");
+    return;
+  }
+  try {
+    const credit = await consumeAiCredits({
+      orgId: identity.orgId,
+      credits: 1,
+      feature: "line_assistant",
+      idempotencyKey: `chat:${turn.session.id}:${createHash("sha256").update(turn.requestId).digest("hex").slice(0, 32)}`,
+      actorEmployeeId: identity.actorEmployeeId,
+    });
+    if (!credit.allowed) {
+      await failChatTurn(identity, turn);
+      await replyText(
+        replyToken,
+        "เครดิต AI ขององค์กรหมดแล้ว กรุณาติดต่อผู้ดูแลเพื่ออัปเกรดแพ็กเกจ",
+      );
+      return;
+    }
+    const result = await runAgent(text, { identity, sessionId: turn.session.id, history: turn.history, signal: AbortSignal.timeout(45_000) });
+    const committed = await completeChatTurn(identity, turn, { answer: result.response, report: result.output.report,
+      responseId: result.responseId, toolsUsed: result.tools_used, source: result.source, channel: "line" });
+    if (!committed) { await replyText(replyToken, "แชตเปลี่ยนแล้ว กรุณาส่งคำถามใหม่"); return; }
+    await replyText(replyToken, result.response);
+  } catch (error) {
+    await failChatTurn(identity, turn).catch(() => undefined);
+    if (error instanceof AiCreditServiceUnavailableError) {
+      await replyText(replyToken, "ระบบเครดิต AI ไม่พร้อมใช้งานชั่วคราว กรุณาลองใหม่อีกครั้ง");
+      return;
+    }
+    await replyText(replyToken, "ไม่สามารถตอบคำถามนี้ได้ชั่วคราว กรุณาระบุรายละเอียดแล้วลองใหม่");
+  }
 }
 
 function tokenFailureText(reason: string): string {

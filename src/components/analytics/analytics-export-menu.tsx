@@ -22,7 +22,7 @@ const DATASETS = [
   "performance",
 ] as const;
 
-export function AnalyticsExportMenu({ days, fullWidth = false }: { days: number; fullWidth?: boolean }) {
+export function AnalyticsExportMenu({ days, fullWidth = false, canViewPayroll = true, channel = "web" }: { days: number; fullWidth?: boolean; canViewPayroll?: boolean; channel?: "web" | "liff" }) {
   const t = useTranslations("dashboard.analytics");
 
   return (
@@ -37,10 +37,10 @@ export function AnalyticsExportMenu({ days, fullWidth = false }: { days: number;
       <DropdownMenuContent align="end" className="w-56">
         <DropdownMenuLabel>{t("chooseDataset")}</DropdownMenuLabel>
         <DropdownMenuSeparator />
-        {DATASETS.map((dataset) => (
+        {DATASETS.filter((dataset) => canViewPayroll || (dataset !== "payroll" && dataset !== "performance")).map((dataset) => (
           <DropdownMenuItem key={dataset} asChild>
             <a
-              href={`/api/analytics/export?days=${days}&dataset=${dataset}`}
+              href={`/api/analytics/export?days=${days}&dataset=${dataset}&channel=${channel}`}
               className="cursor-pointer"
             >
               <FileSpreadsheet className="h-4 w-4 text-orange-500" />

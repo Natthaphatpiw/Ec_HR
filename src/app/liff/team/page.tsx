@@ -12,7 +12,7 @@ import {
   listLeaveRequestsForOrg,
   listTeamForSupervisor,
 } from "@/lib/data";
-import { formatTime } from "@/lib/utils";
+import { bangkokDateKey, formatTime } from "@/lib/utils";
 
 export default async function LiffTeamPage() {
   const t = await getTranslations("liff.team");
@@ -46,8 +46,8 @@ export default async function LiffTeamPage() {
     listLeaveRequestsForOrg(me.org_id),
   ]);
 
-  const today = new Date().toISOString().slice(0, 10);
-  const todayIns = logs.filter((l) => l.timestamp.startsWith(today) && l.type === "in");
+  const today = bangkokDateKey();
+  const todayIns = logs.filter((l) => bangkokDateKey(l.timestamp) === today && l.type === "in");
   const teamIds = new Set(team.map((e) => e.id));
   const presentIds = new Set(todayIns.filter((l) => teamIds.has(l.employee_id)).map((l) => l.employee_id));
   const onLeaveIds = new Set(

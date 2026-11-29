@@ -13,7 +13,9 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { resolveAnalyticsAccess } from "@/lib/analytics-access";
+import { requireDashboardAccess } from "@/lib/dashboard-access";
+import { resolveWebAgentIdentity, type AgentIdentity } from "@/lib/ai/identity";
+import { resolveAgentDataScope } from "@/lib/ai/scope";
 import { getWorkforceAssistantReport } from "@/lib/data";
 import {
   isWorkforceReportToken,
@@ -30,11 +32,17 @@ interface ReportView {
   createdAt: string;
 }
 
-async function loadReport(slug: string, orgId: string): Promise<ReportView | null> {
+async function loadReport(slug: string, identity: AgentIdentity, fingerprint: string): Promise<ReportView | null> {
   if (isWorkforceReportToken(slug)) {
     try {
       const token = readWorkforceReportToken(slug);
-      if (token.orgId !== orgId) return null;
+      if (token.orgId !== identity.orgId) return null;
+      const hasActorScope = Boolean(token.actorKey || token.scopeFingerprint);
+      if (hasActorScope) {
+        if (token.actorKey !== identity.actorKey || token.scopeFingerprint !== fingerprint) return null;
+      } else if (identity.scope !== "organization") {
+        return null;
+      }
       return {
         report: token.report,
         createdAt: token.createdAt,
@@ -44,8 +52,9 @@ async function loadReport(slug: string, orgId: string): Promise<ReportView | nul
     }
   }
 
+  if (identity.scope !== "organization") return null;
   try {
-    const record = await getWorkforceAssistantReport(orgId, slug);
+    const record = await getWorkforceAssistantReport(identity.orgId, slug);
     if (!record?.report_payload) return null;
     const report = workforceReportPayloadSchema.safeParse(record.report_payload);
     if (!report.success) return null;
@@ -63,10 +72,23 @@ export default async function WorkforceReportPage({
 }: {
   params: Promise<{ slug: string }>;
 }) {
-  const access = await resolveAnalyticsAccess();
-  if (!access.ok) notFound();
+  const dashboard = await requireDashboardAccess();
+  const identity = await resolveWebAgentIdentity("web");
+  if (!identity || identity.orgId !== dashboard.orgId) notFound();
+  let fingerprint: string;
+  try {
+    fingerprint = (await resolveAgentDataScope(identity)).fingerprint;
+  } catch {
+    notFound();
+  }
   const { slug } = await params;
-  const view = await loadReport(decodeURIComponent(slug), access.orgId);
+  let decodedSlug: string;
+  try {
+    decodedSlug = decodeURIComponent(slug);
+  } catch {
+    notFound();
+  }
+  const view = await loadReport(decodedSlug, identity, fingerprint);
   if (!view) notFound();
 
   const formattedCreatedAt = new Intl.DateTimeFormat("th-TH", {
@@ -112,7 +134,7 @@ export default async function WorkforceReportPage({
                 <FileText className="h-4 w-4 text-orange-500" />
                 รายงานพร้อมใช้งาน
               </div>
-              <p className="mt-1 max-w-xs">สรุปจากข้อมูลที่อยู่ในขอบเขตองค์กรของคุณ</p>
+              <p className="mt-1 max-w-xs">สรุปจากข้อมูลที่อยู่ในขอบเขต{identity.scope === "organization" ? "องค์กร" : "ทีม"}ของคุณ</p>
             </div>
           </CardContent>
         </Card>

@@ -1,350 +1,113 @@
-import { randomUUID } from "crypto";
+import { createHash } from "node:crypto";
+import { isSameOriginRequest } from "@/lib/request-origin";
 import { NextResponse } from "next/server";
-import { resolveAnalyticsAccess } from "@/lib/analytics-access";
-import { isDashboardOwnerAuthorized } from "@/lib/dashboard-session";
-import {
-  hasWorkforceAssistantResponse,
-  saveWorkforceAssistantReport,
-} from "@/lib/data";
-import { DEMO_WORKFORCE_SOURCE_ID } from "@/lib/demo-workforce";
-import { buildWorkforceAssistantContext } from "@/lib/workforce-assistant/context";
-import { runDeterministicWorkforceAssistant } from "@/lib/workforce-assistant/fallback";
-import { validateWorkforceAssistantOutput } from "@/lib/workforce-assistant/guardrails";
-import {
-  createOpenAIWorkforceAssistantStream,
-  isOpenAIWorkforceAssistantConfigured,
-} from "@/lib/workforce-assistant/openai";
-import {
-  acquireWorkforceAssistantConcurrency,
-  checkWorkforceAssistantRateLimit,
-  WorkforceAssistantRateLimitUnavailableError,
-  workforceAssistantClientKey,
-} from "@/lib/workforce-assistant/rate-limit";
-import {
-  createWorkforceContinuationToken,
-  createWorkforceReportToken,
-  verifyWorkforceContinuationToken,
-} from "@/lib/workforce-assistant/report-token";
-import {
-  WORKFORCE_ASSISTANT_MODEL,
-  workforceAssistantOutputSchema,
-  workforceAssistantRequestSchema,
-  type WorkforceAssistantOutput,
-} from "@/lib/workforce-assistant/schema";
-import {
-  chunkText,
-  encodeStreamEvent,
-} from "@/lib/workforce-assistant/stream";
+import { aiCreditHeaders, consumeAiCredits } from "@/lib/ai-credits";
+import { beginChatTurn, completeChatTurn, failChatTurn, type ChatTurnLease } from "@/lib/ai/chat-store";
+import { chatErrorResponse, chatRequestId } from "@/lib/ai/chat-http";
+import { resolveWebAgentIdentity, type AgentIdentity } from "@/lib/ai/identity";
+import { scopedReportUrl } from "@/lib/ai/report";
+import { AiRuntimeError, runSharedAgent } from "@/lib/ai/runtime";
+import { openAIKey } from "@/lib/ai/config";
+import { acquireWorkforceAssistantConcurrency, checkWorkforceAssistantRateLimit, WorkforceAssistantRateLimitUnavailableError, workforceAssistantClientKey } from "@/lib/workforce-assistant/rate-limit";
+import { workforceAssistantRequestSchema } from "@/lib/workforce-assistant/schema";
+import { chunkText, encodeStreamEvent } from "@/lib/workforce-assistant/stream";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 120;
 
-function envEnabled(name: string): boolean {
-  return process.env[name]?.trim().toLowerCase() === "true";
-}
-
-async function previousResponseIsAllowed(input: {
-  orgId: string;
-  responseId: string;
-  continuationToken?: string | null;
-}): Promise<boolean> {
-  if (
-    input.continuationToken &&
-    verifyWorkforceContinuationToken(
-      input.continuationToken,
-      input.orgId,
-      input.responseId,
-    )
-  ) {
-    return true;
-  }
-  try {
-    return await hasWorkforceAssistantResponse(input.orgId, input.responseId);
-  } catch {
-    return false;
-  }
-}
-
-async function finalizeOutput(input: {
-  output: WorkforceAssistantOutput;
-  orgId: string;
-  employeeId?: string | null;
-  userMessage: string;
-  responseId: string;
-  source: "openai" | "deterministic";
-  allowSyntheticTokenFallback: boolean;
-}) {
-  const createdAt = new Date().toISOString();
-  const reportSlug = `workforce-${randomUUID()}`;
-  const model = input.source === "openai" ? WORKFORCE_ASSISTANT_MODEL : "deterministic-json";
-
-  // Synthetic demo reports are self-contained signed URLs and deliberately do
-  // not accumulate AI_AGENT_INTERACTIONS. Tenant audit persistence is opt-in.
-  let persisted = false;
-  if (!input.allowSyntheticTokenFallback && envEnabled("WORKFORCE_ASSISTANT_AUDIT_ENABLED")) {
-    try {
-      await saveWorkforceAssistantReport({
-        orgId: input.orgId,
-        employeeId: input.employeeId,
-        userMessage: input.userMessage,
-        agentResponse: input.output.answer,
-        openaiResponseId: input.responseId,
-        model,
-        reportSlug,
-        reportPayload: input.output.report,
-        responseSource: input.source,
-      });
-      persisted = true;
-    } catch (error) {
-      console.warn(
-        "[workforce-assistant] optional report audit persistence unavailable",
-        error instanceof Error ? error.message : "unknown error",
-      );
-    }
-  }
-
-  const reportUrl = input.allowSyntheticTokenFallback
-    ? `/dashboard/ai-reports/${encodeURIComponent(
-        createWorkforceReportToken({
-          orgId: input.orgId,
-          responseId: input.responseId,
-          model,
-          source: input.source,
-          answer: input.output.answer,
-          report: input.output.report,
-          createdAt,
-        }),
-      )}`
-    : persisted
-      ? `/dashboard/ai-reports/${reportSlug}`
-      : null;
-  return {
-    reportUrl,
-    continuationToken: createWorkforceContinuationToken(input.orgId, input.responseId),
-  };
+function replay(answer: string, metadata: Record<string, unknown>, sessionId: string) {
+  const responseId = typeof metadata.responseId === "string" ? metadata.responseId : "cached";
+  const source = metadata.source === "openai" ? "openai" : "deterministic";
+  const body = new ReadableStream<Uint8Array>({ start(controller) {
+    controller.enqueue(encodeStreamEvent({ type: "start", responseId, source }));
+    for (const delta of chunkText(answer)) controller.enqueue(encodeStreamEvent({ type: "delta", delta }));
+    controller.enqueue(encodeStreamEvent({ type: "done", answer, responseId, continuationToken: "", reportUrl: typeof metadata.reportUrl === "string" ? metadata.reportUrl : null, source, sessionId }));
+    controller.close();
+  } });
+  return new Response(body, { headers: { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "private, no-store" } });
 }
 
 export async function POST(request: Request) {
-  if (!(await isDashboardOwnerAuthorized())) {
-    return NextResponse.json({ error: "Dashboard owner authorization is required." }, { status: 401 });
-  }
-
-  const parsed = workforceAssistantRequestSchema.safeParse(await request.json().catch(() => null));
-  if (!parsed.success) {
-    return NextResponse.json({ error: "A valid message is required." }, { status: 400 });
-  }
-
-  const access = await resolveAnalyticsAccess();
-  if (!access.ok) {
-    return NextResponse.json(
-      { error: "You are not authorized to use the workforce assistant." },
-      { status: 403 },
-    );
-  }
-
-  const clientKey = workforceAssistantClientKey(request);
-  let rateLimit;
+  if (!isSameOriginRequest(request)) return NextResponse.json({ error: "Invalid origin." }, { status: 403 });
+  let identity: AgentIdentity | null = null;
+  let lease: ChatTurnLease | undefined;
+  let release: (() => void) | undefined;
   try {
-    rateLimit = await checkWorkforceAssistantRateLimit({
-      organizationId: access.orgId,
-      clientKey,
-    });
-  } catch (error) {
-    if (error instanceof WorkforceAssistantRateLimitUnavailableError) {
-      return NextResponse.json(
-        { error: "The workforce assistant quota service is temporarily unavailable." },
-        { status: 503, headers: { "Retry-After": "30" } },
-      );
+    identity = await resolveWebAgentIdentity("web");
+    if (!identity) return NextResponse.json({ error: "Authorization is required." }, { status: 401 });
+    const parsed = workforceAssistantRequestSchema.safeParse(await request.json().catch(() => null));
+    if (!parsed.success) return NextResponse.json({ error: "A valid message is required." }, { status: 400 });
+    const turn = await beginChatTurn(identity, { requestId: chatRequestId(request, parsed.data.requestId), message: parsed.data.message });
+    if (turn.status === "busy") return NextResponse.json({ code: "chat_busy", error: "แชตนี้กำลังตอบข้อความอื่น กรุณารอสักครู่" }, { status: 409, headers: { "Retry-After": "3" } });
+    if (turn.status === "duplicate") return replay(turn.cachedAnswer, turn.cachedMetadata ?? {}, turn.session.id);
+    lease = turn;
+    if (!openAIKey()) {
+      await failChatTurn(identity, turn); lease = undefined;
+      return NextResponse.json({ code: "ai_not_configured", error: "ผู้ช่วย AI ยังไม่ได้ตั้งค่าการเชื่อมต่อ กรุณาติดต่อผู้ดูแล" }, { status: 503, headers: { "Retry-After": "30" } });
     }
-    throw error;
-  }
-  const rateLimitHeaders = {
-    "X-RateLimit-Limit": String(rateLimit.limit),
-    "X-RateLimit-Remaining": String(rateLimit.remaining),
-    "X-RateLimit-Reset": String(rateLimit.resetAtSeconds),
-  };
-  if (!rateLimit.allowed) {
-    return NextResponse.json(
-      { error: "Too many workforce assistant requests. Please try again shortly." },
-      {
-        status: 429,
-        headers: {
-          ...rateLimitHeaders,
-          "Retry-After": String(rateLimit.retryAfterSeconds),
-        },
-      },
-    );
-  }
-
-  const previousResponseId = parsed.data.previousResponseId ?? null;
-  if (
-    previousResponseId &&
-    !(await previousResponseIsAllowed({
-      orgId: access.orgId,
-      responseId: previousResponseId,
-      continuationToken: parsed.data.continuationToken,
-    }))
-  ) {
-    return NextResponse.json(
-      { error: "The previous conversation could not be verified. Start a new chat." },
-      { status: 400 },
-    );
-  }
-
-  const context = await buildWorkforceAssistantContext(access, parsed.data.message);
-  const concurrency = acquireWorkforceAssistantConcurrency({
-    organizationId: access.orgId,
-    clientKey,
-  });
-  const concurrencyHeaders = {
-    "X-Concurrency-Limit": String(concurrency.limit),
-    "X-Concurrency-Remaining": String(concurrency.remaining),
-  };
-  if (!concurrency.allowed) {
-    return NextResponse.json(
-      { error: "The workforce assistant is busy. Please try again shortly." },
-      {
-        status: 429,
-        headers: {
-          ...rateLimitHeaders,
-          ...concurrencyHeaders,
-          "Retry-After": String(concurrency.retryAfterSeconds),
-        },
-      },
-    );
-  }
-
-  const upstreamAbort = new AbortController();
-  const abortUpstream = () => upstreamAbort.abort();
-  request.signal.addEventListener("abort", abortUpstream, { once: true });
-
-  const body = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      try {
-        let output: WorkforceAssistantOutput;
-        let responseId: string;
-        let source: "openai" | "deterministic";
-
-        if (!isOpenAIWorkforceAssistantConfigured()) {
-          output = workforceAssistantOutputSchema.parse(
-            runDeterministicWorkforceAssistant(parsed.data.message, context),
-          );
-          responseId = `demo_${randomUUID()}`;
-          source = "deterministic";
-        } else {
-          const stream = await createOpenAIWorkforceAssistantStream({
-            message: parsed.data.message,
-            context,
-            previousResponseId:
-              previousResponseId?.startsWith("resp_") ? previousResponseId : undefined,
-            signal: upstreamAbort.signal,
-          });
-          let openAIResponseId = "";
-          let structuredJson = "";
-
-          for await (const event of stream) {
-            if (upstreamAbort.signal.aborted) return;
-            if (event.type === "response.created") {
-              openAIResponseId = event.response.id;
-            } else if (event.type === "response.output_text.delta") {
-              // Buffer the complete structured payload. No model-authored text is
-              // streamed to the browser until schema and context guards pass.
-              structuredJson += event.delta;
-            } else if (event.type === "response.completed") {
-              openAIResponseId ||= event.response.id;
-              structuredJson ||= event.response.output_text;
-            } else if (event.type === "error" || event.type === "response.failed") {
-              throw new Error("OpenAI could not complete the workforce response.");
-            } else if (event.type === "response.incomplete") {
-              throw new Error("OpenAI returned an incomplete workforce response.");
-            }
+    const clientKey = workforceAssistantClientKey(request);
+    const rate = await checkWorkforceAssistantRateLimit({ organizationId: identity.orgId, clientKey });
+    const rateHeaders = { "X-RateLimit-Limit": String(rate.limit), "X-RateLimit-Remaining": String(rate.remaining), "X-RateLimit-Reset": String(rate.resetAtSeconds) };
+    if (!rate.allowed) {
+      await failChatTurn(identity, turn); lease = undefined;
+      return NextResponse.json({ error: "Too many requests. Please try again shortly." }, { status: 429, headers: { ...rateHeaders, "Retry-After": String(rate.retryAfterSeconds) } });
+    }
+    const concurrency = acquireWorkforceAssistantConcurrency({ organizationId: identity.orgId, clientKey });
+    if (!concurrency.allowed) {
+      await failChatTurn(identity, turn); lease = undefined;
+      return NextResponse.json({ error: "The assistant is busy. Please try again shortly." }, { status: 429, headers: { ...rateHeaders, "Retry-After": String(concurrency.retryAfterSeconds) } });
+    }
+    release = concurrency.release;
+    const credit = await consumeAiCredits({ orgId: identity.orgId, credits: 3, feature: "workforce_report",
+      idempotencyKey: `chat:${turn.session.id}:${createHash("sha256").update(turn.requestId).digest("hex").slice(0, 32)}`, actorEmployeeId: identity.actorEmployeeId });
+    if (!credit.allowed) {
+      release(); release = undefined;
+      await failChatTurn(identity, turn); lease = undefined;
+      return NextResponse.json({ code: "ai_credit_limit_reached", error: "Monthly AI credits are exhausted.", plan: credit.planCode, remaining: credit.remainingCredits, resetsAt: credit.periodEnd }, { status: 402, headers: { ...rateHeaders, ...aiCreditHeaders(credit) } });
+    }
+    const actor = identity;
+    const abort = new AbortController();
+    const onAbort = () => abort.abort();
+    request.signal.addEventListener("abort", onAbort, { once: true });
+    if (request.signal.aborted) abort.abort();
+    const body = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        let committed = false;
+        try {
+          const result = await runSharedAgent({ identity: actor, message: parsed.data.message,
+            sessionId: turn.session.id, history: turn.history, signal: abort.signal,
+            onProgress(status) { if (!abort.signal.aborted) controller.enqueue(encodeStreamEvent({ type: "status", status })); } });
+          abort.signal.throwIfAborted();
+          const reportUrl = await scopedReportUrl(actor, result);
+          committed = await completeChatTurn(actor, turn, { answer: result.response, report: result.output.report,
+            responseId: result.responseId, toolsUsed: result.tools_used, source: result.source, channel: actor.channel, metadata: { reportUrl } });
+          if (!committed) throw new Error("chat_changed");
+          abort.signal.throwIfAborted();
+          controller.enqueue(encodeStreamEvent({ type: "start", responseId: result.responseId, source: result.source }));
+          for (const delta of chunkText(result.response)) controller.enqueue(encodeStreamEvent({ type: "delta", delta }));
+          controller.enqueue(encodeStreamEvent({ type: "done", answer: result.response, responseId: result.responseId,
+            continuationToken: "", reportUrl, source: result.source, sessionId: turn.session.id }));
+          controller.close();
+        } catch (error) {
+          if (!committed) await failChatTurn(actor, turn).catch(() => undefined);
+          if (!abort.signal.aborted) {
+            controller.enqueue(encodeStreamEvent({ type: "error", message: error instanceof AiRuntimeError ? error.message : "ไม่สามารถตอบข้อความนี้ได้ แชตอาจเปลี่ยนแล้ว กรุณาลองใหม่" }));
+            controller.close();
           }
-
-          const parsedOutput = (() => {
-            try {
-              return workforceAssistantOutputSchema.safeParse(JSON.parse(structuredJson));
-            } catch {
-              return { success: false } as const;
-            }
-          })();
-          const guardrail = parsedOutput.success
-            ? validateWorkforceAssistantOutput(parsedOutput.data, context)
-            : { safe: false, reasons: ["schema_validation"] };
-
-          if (parsedOutput.success && guardrail.safe && openAIResponseId) {
-            output = parsedOutput.data;
-            responseId = openAIResponseId;
-            source = "openai";
-          } else {
-            console.warn(
-              "[workforce-assistant] model payload rejected; using deterministic fallback",
-              guardrail.reasons.join(",") || "missing_response_id",
-            );
-            output = workforceAssistantOutputSchema.parse(
-              runDeterministicWorkforceAssistant(parsed.data.message, context),
-            );
-            responseId = `fallback_${randomUUID()}`;
-            source = "deterministic";
-          }
+        } finally {
+          concurrency.release();
+          request.signal.removeEventListener("abort", onAbort);
         }
-
-        controller.enqueue(encodeStreamEvent({ type: "start", responseId, source }));
-        for (const delta of chunkText(output.answer)) {
-          if (upstreamAbort.signal.aborted) return;
-          controller.enqueue(encodeStreamEvent({ type: "delta", delta }));
-        }
-        const finalized = await finalizeOutput({
-          output,
-          orgId: access.orgId,
-          employeeId: access.employee?.id,
-          userMessage: parsed.data.message,
-          responseId,
-          source,
-          allowSyntheticTokenFallback: context.sourceId === DEMO_WORKFORCE_SOURCE_ID,
-        });
-        controller.enqueue(
-          encodeStreamEvent({
-            type: "done",
-            answer: output.answer,
-            responseId,
-            continuationToken: finalized.continuationToken,
-            reportUrl: finalized.reportUrl,
-            source,
-          }),
-        );
-        controller.close();
-      } catch (error) {
-        if (upstreamAbort.signal.aborted) return;
-        console.error(
-          "[workforce-assistant] response failed",
-          error instanceof Error ? error.message : "unknown error",
-        );
-        controller.enqueue(
-          encodeStreamEvent({
-            type: "error",
-            message: "The workforce assistant could not complete this request. Please try again.",
-          }),
-        );
-        controller.close();
-      } finally {
-        concurrency.release();
-        request.signal.removeEventListener("abort", abortUpstream);
-      }
-    },
-    cancel() {
-      upstreamAbort.abort();
-      concurrency.release();
-      request.signal.removeEventListener("abort", abortUpstream);
-    },
-  });
-
-  return new Response(body, {
-    headers: {
-      "Content-Type": "application/x-ndjson; charset=utf-8",
-      "Cache-Control": "no-store, max-age=0",
-      "X-Accel-Buffering": "no",
-      ...rateLimitHeaders,
-      ...concurrencyHeaders,
-    },
-  });
+      },
+      async cancel() { abort.abort(); concurrency.release(); await failChatTurn(actor, turn).catch(() => undefined); request.signal.removeEventListener("abort", onAbort); },
+    });
+    lease = undefined; release = undefined;
+    return new Response(body, { headers: { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "private, no-store, max-age=0", "X-Accel-Buffering": "no", ...rateHeaders, ...aiCreditHeaders(credit), "X-Concurrency-Limit": String(concurrency.limit), "X-Concurrency-Remaining": String(concurrency.remaining) } });
+  } catch (error) {
+    release?.();
+    if (identity && lease) await failChatTurn(identity, lease).catch(() => undefined);
+    if (error instanceof WorkforceAssistantRateLimitUnavailableError) return NextResponse.json({ error: "The assistant quota service is unavailable." }, { status: 503, headers: { "Retry-After": "30" } });
+    return chatErrorResponse(error);
+  }
 }

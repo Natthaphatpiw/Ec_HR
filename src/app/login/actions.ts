@@ -9,6 +9,8 @@ import {
   getDashboardAuthState,
 } from "@/lib/dashboard-auth-config";
 import { createSignedSession } from "@/lib/signed-session";
+import { safeDashboardNext } from "@/lib/dashboard-login-path";
+import { deleteLiffSession } from "@/lib/liff-session";
 
 function sameCredential(actual: string, expected: string): boolean {
   const actualDigest = createHash("sha256").update(actual, "utf8").digest();
@@ -16,14 +18,9 @@ function sameCredential(actual: string, expected: string): boolean {
   return timingSafeEqual(actualDigest, expectedDigest);
 }
 
-function safeNextPath(value: FormDataEntryValue | null): string {
-  const path = typeof value === "string" ? value : "";
-  return path.startsWith("/dashboard") && !path.startsWith("//") ? path : "/dashboard";
-}
-
 export async function loginAction(formData: FormData): Promise<never> {
   const auth = getDashboardAuthState();
-  const nextPath = safeNextPath(formData.get("next"));
+  const nextPath = safeDashboardNext(formData.get("next"));
 
   if (auth.status === "disabled") redirect(nextPath);
   if (auth.status === "misconfigured") redirect(`/login?error=config&next=${encodeURIComponent(nextPath)}`);
@@ -58,6 +55,7 @@ export async function loginAction(formData: FormData): Promise<never> {
 }
 
 export async function logoutAction(): Promise<never> {
+  try { await deleteLiffSession(); } catch { console.error("[logout] Session store was temporarily unavailable."); }
   const cookieStore = await cookies();
   cookieStore.delete(DASHBOARD_SESSION_COOKIE);
   redirect("/login");

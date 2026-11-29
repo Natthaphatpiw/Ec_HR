@@ -1,4 +1,5 @@
 export type WorkforceAssistantStreamEvent =
+  | { type: "status"; status: "querying" | "repairing" | "answering" }
   | { type: "start"; responseId: string; source: "openai" | "deterministic" }
   | { type: "delta"; delta: string }
   | {
@@ -8,6 +9,7 @@ export type WorkforceAssistantStreamEvent =
       continuationToken: string;
       reportUrl: string | null;
       source: "openai" | "deterministic";
+      sessionId?: string;
     }
   | { type: "error"; message: string };
 

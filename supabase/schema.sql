@@ -197,3 +197,41 @@ ALTER TABLE ai_agent_interactions ENABLE ROW LEVEL SECURITY;
 --   supervisor: can SELECT same-department rows + UPDATE leave/OT status
 --   hr: full SELECT/INSERT/UPDATE/DELETE within org
 --   executive: read-only across org
+
+-- 12-13. Durable agent conversations. Apply v9 after the baseline for scoped
+-- query roles/RPCs and the one-active-session/index guarantees. No HR seeds.
+CREATE TABLE IF NOT EXISTS public.ai_chat_sessions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  org_id UUID NOT NULL REFERENCES public.organizations(id) ON DELETE CASCADE,
+  actor_employee_id UUID REFERENCES public.employees(id) ON DELETE CASCADE,
+  actor_kind TEXT NOT NULL CHECK (actor_kind IN ('employee','owner')),
+  actor_key TEXT NOT NULL,
+  scope TEXT NOT NULL CHECK (scope IN ('organization','team','self')),
+  scope_fingerprint TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','closed','expired')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_activity_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  idle_expires_at TIMESTAMPTZ NOT NULL,
+  closed_at TIMESTAMPTZ,
+  close_reason TEXT,
+  lease_token UUID,
+  lease_expires_at TIMESTAMPTZ,
+  lease_turn_id UUID
+);
+CREATE TABLE IF NOT EXISTS public.ai_chat_turns (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  session_id UUID NOT NULL REFERENCES public.ai_chat_sessions(id) ON DELETE CASCADE,
+  request_id TEXT NOT NULL CHECK (length(request_id) BETWEEN 1 AND 128),
+  channel TEXT NOT NULL CHECK (channel IN ('web','liff','line')),
+  user_message TEXT NOT NULL CHECK (length(user_message) BETWEEN 1 AND 8000),
+  assistant_answer TEXT CHECK (length(assistant_answer) <= 24000),
+  metadata JSONB NOT NULL DEFAULT '{}'::JSONB,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','completed','failed')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  completed_at TIMESTAMPTZ,
+  UNIQUE (session_id,request_id)
+);
+ALTER TABLE public.ai_chat_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.ai_chat_turns ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.ai_chat_sessions,public.ai_chat_turns FROM PUBLIC,anon,authenticated;

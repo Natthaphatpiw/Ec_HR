@@ -8,7 +8,7 @@ const STARTER_INCLUDED = [
   "Database พื้นฐาน (Supabase) + audit log",
   "ติดตั้งให้ถึงโรงงาน · เทรนทีม HR 1 ครั้ง",
   "Support ทาง LINE + email — ตอบใน 24 ชม.",
-  "ผู้ช่วย AI ภาษาไทย/อังกฤษ/จีน รวมในแพ็คเกจ",
+  "ผู้ช่วย AI ภาษาไทย/อังกฤษ/จีน 200 เครดิตต่อเดือน",
 ];
 
 export function LandingFinalCta() {
@@ -90,7 +90,7 @@ export function LandingFinalCta() {
           >
             <Sparkles className="h-3 w-3" />
             <span>
-              ทีมใหญ่กว่า 30 คน หรือต้องการ <span className="underline-offset-2 group-hover:underline">Managed Database + AI ขั้นสูง</span> — มีแพ็คเกจ Pro / Enterprise แยก
+              ทีมใหญ่กว่า 30 คน หรือต้องการ <span className="underline-offset-2 group-hover:underline">Managed Database + AI ขั้นสูง</span> — ดูแพ็คเกจ Growth 1,200 เครดิต หรือ Scale ไม่จำกัด
             </span>
           </Link>
         </div>

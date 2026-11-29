@@ -32,12 +32,10 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { resolveAnalyticsAccess } from "@/lib/analytics-access";
+import { requireDashboardAccess } from "@/lib/dashboard-access";
+import type { WorkforceAnalytics } from "@/lib/analytics";
+import { loadAuthorizedWorkforceAnalytics } from "@/lib/analytics-authorized";
 import {
-  getWorkforceAnalytics,
-  type WorkforceAnalytics,
-} from "@/lib/analytics";
-import {
-  buildDemoWorkforceAnalytics,
   getDemoWorkforceDailyRoster,
   getDemoWorkforceDates,
   getDemoWorkforceEmployeeStats,
@@ -59,6 +57,7 @@ export default async function DashboardAnalyticsPage({
 }: {
   searchParams: Promise<AnalyticsSearchParams>;
 }) {
+  const dashboard = await requireDashboardAccess();
   const [{ days: rawDays }, t, locale, access] = await Promise.all([
     searchParams,
     getTranslations("dashboard.analytics"),
@@ -88,20 +87,11 @@ export default async function DashboardAnalyticsPage({
     );
   }
 
-  const useDemoWorkforce = shouldUseDemoWorkforceSource(access.orgId);
+  const canViewPayroll = dashboard.canViewPayroll && access.scope === "organization";
+  const useDemoWorkforce = access.scope === "organization" && shouldUseDemoWorkforceSource(access.orgId);
   let analytics: WorkforceAnalytics;
   try {
-    analytics = useDemoWorkforce
-      ? buildDemoWorkforceAnalytics(days, {
-          orgId: access.orgId,
-          scope: access.scope,
-        })
-      : await getWorkforceAnalytics({
-          orgId: access.orgId,
-          days,
-          employeeIds: access.employeeIds,
-          scope: access.scope,
-        });
+    analytics = await loadAuthorizedWorkforceAnalytics(access, { days });
   } catch (error) {
     console.error("[analytics] dashboard failed to load", error);
     return (
@@ -190,7 +180,7 @@ export default async function DashboardAnalyticsPage({
                 </Button>
               ))}
             </div>
-            <AnalyticsExportMenu days={days} />
+            <AnalyticsExportMenu days={days} canViewPayroll={canViewPayroll} />
           </div>
         </div>
 
@@ -269,20 +259,20 @@ export default async function DashboardAnalyticsPage({
                     : `${number.format(analytics.summary.recordedGeofencePassRate)}%`
                 }
               />
-              <PulseRow
+              {canViewPayroll && <PulseRow
                 icon={Banknote}
                 label={t("employerSsoCost")}
                 value={currency.format(analytics.summary.employerSsoCost)}
-              />
+              />}
               <div className="grid grid-cols-2 gap-3 border-t border-navy-100 pt-4">
                 <CoverageMetric label={t("lineBinding")} value={analytics.summary.lineBindingRate} />
-                <CoverageMetric label={t("salaryCoverage")} value={analytics.summary.salaryCoverageRate} />
+                {canViewPayroll && <CoverageMetric label={t("salaryCoverage")} value={analytics.summary.salaryCoverageRate} />}
               </div>
             </CardContent>
           </Card>
         </section>
 
-        <section className="mt-6 grid gap-4 xl:grid-cols-2">
+        <section className={cn("mt-6 grid gap-4", canViewPayroll && "xl:grid-cols-2")}>
           <Card>
             <CardHeader>
               <CardTitle>{t("departmentAttendanceTitle")}</CardTitle>
@@ -295,7 +285,7 @@ export default async function DashboardAnalyticsPage({
             <CardContent>
               {analytics.departments.length > 0 ? (
                 <DepartmentAttendanceChart
-                  data={analytics.departments}
+                  data={analytics.departments.map((row) => ({ department: row.department, attendanceRate: row.attendanceRate }))}
                   attendanceLabel={t("attendanceRate")}
                 />
               ) : (
@@ -304,7 +294,7 @@ export default async function DashboardAnalyticsPage({
             </CardContent>
           </Card>
 
-          <Card>
+          {canViewPayroll && <Card>
             <CardHeader>
               <CardTitle>{t("payrollTrendTitle")}</CardTitle>
               <CardDescription>{t("payrollTrendDescription")}</CardDescription>
@@ -320,7 +310,7 @@ export default async function DashboardAnalyticsPage({
                 <EmptyState label={t("noData")} />
               )}
             </CardContent>
-          </Card>
+          </Card>}
         </section>
 
         <section className="mt-6 grid gap-4 xl:grid-cols-3">
@@ -344,7 +334,7 @@ export default async function DashboardAnalyticsPage({
                     <TableHead className="text-right">{t("attendanceRate")}</TableHead>
                     <TableHead className="text-right">{t("lateRate")}</TableHead>
                     <TableHead className="text-right">{t("approvedOtHours")}</TableHead>
-                    <TableHead className="text-right">{t("netPayroll")}</TableHead>
+                    {canViewPayroll && <TableHead className="text-right">{t("netPayroll")}</TableHead>}
                     {!useDemoWorkforce && (
                       <TableHead className="pr-6 text-right">{t("averageKpi")}</TableHead>
                     )}
@@ -358,9 +348,9 @@ export default async function DashboardAnalyticsPage({
                       <TableCell className="text-right tabular-nums">{number.format(row.attendanceRate)}%</TableCell>
                       <TableCell className="text-right tabular-nums">{number.format(row.lateRate)}%</TableCell>
                       <TableCell className="text-right tabular-nums">{number.format(row.approvedOtHours)}</TableCell>
-                      <TableCell className={cn("text-right tabular-nums", useDemoWorkforce && "pr-6")}>
+                      {canViewPayroll && <TableCell className={cn("text-right tabular-nums", useDemoWorkforce && "pr-6")}>
                         {currency.format(row.latestNetPay)}
-                      </TableCell>
+                      </TableCell>}
                       {!useDemoWorkforce && (
                         <TableCell className="pr-6 text-right tabular-nums">
                           {row.averageKpi == null ? t("notAvailable") : number.format(row.averageKpi)}
@@ -447,7 +437,7 @@ export default async function DashboardAnalyticsPage({
                 <CardDescription>{t("dataQualityDescription")}</CardDescription>
               </CardHeader>
               <CardContent className="space-y-4">
-                {analytics.dataQuality.map((issue) => (
+                {analytics.dataQuality.filter((issue) => canViewPayroll || issue.key !== "missing_salary").map((issue) => (
                   <div key={issue.key} className="flex items-center justify-between gap-4">
                     <div className="flex items-center gap-2 text-sm text-navy-700">
                       <Database className="h-4 w-4 shrink-0 text-navy-400" />
@@ -475,7 +465,7 @@ export default async function DashboardAnalyticsPage({
               <CardContent className="space-y-2 text-xs leading-5 text-navy-600">
                 <p>{t("methodologyAttendance")}</p>
                 {!useDemoWorkforce && <p>{t("methodologyEmployeeAttendance")}</p>}
-                <p>{t("methodologyPayroll")}</p>
+                {canViewPayroll && <p>{t("methodologyPayroll")}</p>}
               </CardContent>
             </Card>
           </div>

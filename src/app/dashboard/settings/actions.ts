@@ -2,15 +2,9 @@
 
 import { revalidatePath } from "next/cache";
 import {
-  getDefaultOrganizationId,
-  getEmployeeByLineId,
-  isDemoMode,
   updateOrganizationGeofence,
 } from "@/lib/data";
-import { getDashboardOrganizationId } from "@/lib/dashboard-auth-config";
-import { getDashboardOwnerSession } from "@/lib/dashboard-session";
-import { shouldUseDemoWorkforceSource } from "@/lib/demo-workforce";
-import { getLiffUserIdFromCookie } from "@/lib/liff-session";
+import { getDashboardAccess } from "@/lib/dashboard-access";
 
 export interface GeofenceSettingsResult {
   ok: boolean;
@@ -30,41 +24,12 @@ function parseRequiredNumber(
 }
 
 async function resolveAuthorizedOrganizationId(): Promise<string> {
-  const dashboardSession = await getDashboardOwnerSession();
-  if (dashboardSession) {
-    const orgId = getDashboardOrganizationId();
-    if (orgId) {
-      if (shouldUseDemoWorkforceSource(orgId) && !isDemoMode()) {
-        throw new Error("บัญชีฝ่ายขายแบบ JSON เป็นโหมดอ่านอย่างเดียวและแก้ไของค์กรจริงไม่ได้");
-      }
-      return orgId;
-    }
-    if (isDemoMode()) return getDefaultOrganizationId();
-    throw new Error("ยังไม่ได้กำหนด DASHBOARD_ORG_ID สำหรับบัญชีเจ้าขององค์กร");
+  const access = await getDashboardAccess();
+  if (!access) throw new Error("กรุณาเข้าสู่ระบบ Dashboard ก่อนแก้ไขการตั้งค่า");
+  if (access.scope !== "organization" || !access.canManageOrganization || access.readOnlyDemo) {
+    throw new Error("เฉพาะเจ้าขององค์กรหรือ HR ที่มีสิทธิ์จัดการองค์กรเท่านั้นที่แก้ไข geofence ได้");
   }
-
-  if (isDemoMode()) return getDefaultOrganizationId();
-
-  const lineUserId = await getLiffUserIdFromCookie();
-  if (!lineUserId) {
-    throw new Error("ไม่พบ LINE session กรุณาเปิดระบบผ่าน LINE แล้วลองใหม่");
-  }
-
-  const actor = await getEmployeeByLineId(lineUserId);
-  if (!actor || actor.account_status !== "active") {
-    throw new Error("บัญชีนี้ยังไม่มีสิทธิ์แก้ไขการตั้งค่าองค์กร");
-  }
-
-  const canManage =
-    actor.is_supervisor ||
-    actor.role === "supervisor" ||
-    actor.role === "hr" ||
-    actor.role === "executive";
-  if (!canManage) {
-    throw new Error("เฉพาะหัวหน้างาน HR หรือผู้บริหารเท่านั้นที่แก้ไข geofence ได้");
-  }
-
-  return actor.org_id;
+  return access.orgId;
 }
 
 export async function saveGeofenceSettings(

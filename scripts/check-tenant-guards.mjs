@@ -35,6 +35,9 @@ const stubs = new Map([
     supabaseAdmin: () => { throw new Error("This check never uses a database."); },
   }],
   [path.join(root, "src/lib/liff-session.ts"), { getLiffUserIdFromCookie: async () => session.lineUserId }],
+  // The web-dashboard identity and the model call are out of scope here.
+  [path.join(root, "src/lib/dashboard-access.ts"), { getDashboardAccess: async () => null }],
+  [path.join(root, "src/lib/mastra/agent.ts"), { runAgent: async () => { throw new Error("This check never calls a model."); } }],
   [path.join(root, "src/lib/line/client.ts"), {
     verifyLineSignature: () => true,
     pushFlex: async (to, message) => { line.pushes.push({ to, altText: message?.altText }); return { ok: true, demo: true }; },
@@ -79,8 +82,7 @@ const src = (relative) => path.join(root, "src", relative);
 const data = load(src("lib/data.ts"));
 const demo = load(src("lib/demo-data.ts"));
 const approvals = load(src("lib/line/approvals.ts"));
-const scopes = load(src("lib/mastra/scope.ts"));
-const { getToolByName } = load(src("lib/mastra/tools.ts"));
+const identities = load(src("lib/ai/identity.ts"));
 const actors = load(src("lib/liff-actor.ts"));
 const webhook = load(src("app/api/line/webhook/route.ts"));
 
@@ -200,37 +202,20 @@ demo.SCHEDULE_CHANGES.push(
 assert.deepEqual((await data.listPendingScheduleChanges([EMP001.id])).map((change) => change.id), ["change-a"]);
 assert.deepEqual(await data.listPendingScheduleChanges([]), []);
 
-// 9. The assistant reads only what the caller may see.
-const selfScope = await scopes.agentScopeForEmployee(EMP001);
-const teamScope = await scopes.agentScopeForEmployee(EMP002);
-const ownerScope = await scopes.agentScopeForEmployee(EMP008);
-const trialScope = await scopes.agentScopeForEmployee(trialOwner);
-assert.deepEqual([selfScope.level, teamScope.level, ownerScope.level, trialScope.level], ["self", "team", "organization", "organization"]);
-assert.deepEqual([...selfScope.members.keys()], [EMP001.id]);
-assert.ok(teamScope.members.has(EMP001.id) && !teamScope.members.has(EMP004.id));
-assert.ok(![...trialScope.members.values()].some((employee) => employee.org_id !== trialOrg.id));
-assert.ok(!trialScope.members.has(EMP001.id));
-
-const balance = getToolByName("get_leave_balance");
-const payroll = getToolByName("get_payroll_summary");
-const attendance = getToolByName("list_attendance");
-const pending = getToolByName("list_pending_approvals");
-assert.ok((await balance.run({ employee_code: "EMP002" }, selfScope)).error);
-assert.equal((await balance.run({ employee_code: "EMP001" }, selfScope)).employee_code, "EMP001");
-assert.equal((await balance.run({ employee_code: "EMP001" }, teamScope)).employee_code, "EMP001");
-assert.ok((await payroll.run({ employee_code: "EMP001" }, teamScope)).error);
-assert.ok(Array.isArray(await payroll.run({ employee_code: "EMP001" }, ownerScope)));
-for (const tool of ["get_employee", "get_leave_balance", "get_payroll_summary", "list_attendance"]) {
-  assert.ok((await getToolByName(tool).run({ employee_code: "EMP001" }, trialScope)).error, `${tool} crossed tenants`);
-}
-assert.deepEqual(await attendance.run({ date: "2026-05-09" }, trialScope), []);
-assert.ok((await attendance.run({ date: "2026-05-09" }, ownerScope)).length > 0, "positive control: the demo day has attendance");
-const trialPending = await pending.run({}, trialScope);
-assert.deepEqual([trialPending.leaves.length, trialPending.overtime.length], [0, 0]);
-const ownerPending = await pending.run({}, ownerScope);
-assert.ok(ownerPending.leaves.length + ownerPending.overtime.length > 0, "positive control: the demo org has pending requests");
-assert.ok((await getToolByName("predict_absenteeism").run({}, trialScope)).flagged_employees.length === 0);
-assert.equal(await scopes.agentScopeForEmployee({ ...EMP001, account_status: "pending_review" }), null);
+// 9. The assistant's identity: own organization only, narrowed to the team or to oneself.
+// (Row-level scoping of its SQL tool is covered by npm run check:ai-sql-sessions.)
+const selfIdentity = await identities.identityForLineUser(EMP001.line_user_id);
+const teamIdentity = await identities.identityForLineUser(EMP002.line_user_id);
+const ownerIdentity = await identities.identityForLineUser(EMP008.line_user_id);
+const trialIdentity = await identities.identityForLineUser(trialOwner.line_user_id);
+assert.equal(selfIdentity, null, "the assistant is for supervisors and above");
+assert.deepEqual([teamIdentity.scope, ownerIdentity.scope, trialIdentity.scope], ["team", "organization", "organization"]);
+assert.ok(teamIdentity.employeeIds.includes(EMP001.id) && !teamIdentity.employeeIds.includes(EMP004.id));
+assert.deepEqual([teamIdentity.canViewPayroll, ownerIdentity.canViewPayroll], [false, true]);
+assert.equal(trialIdentity.orgId, trialOrg.id);
+assert.equal(ownerIdentity.orgId, demo.ORGANIZATION.id);
+assert.equal(await identities.identityForLineUser(lineId(4)), null, "a pending applicant has no assistant");
+assert.equal(await identities.identityForLineUser(lineId(99)), null);
 
 // 10. The real session gate used by every LIFF action.
 session.lineUserId = undefined;
@@ -253,10 +238,15 @@ EMP002.subordinate_ids = [...(EMP002.subordinate_ids ?? []), waiting.employee.id
 const team = (await actors.activeTeamOf(EMP002)).map((member) => member.id);
 EMP002.subordinate_ids = EMP002.subordinate_ids.filter((id) => id !== waiting.employee.id && id !== trialOwner.id);
 assert.ok(team.includes(EMP001.id) && !team.includes(waiting.employee.id) && !team.includes(trialOwner.id));
+session.lineUserId = undefined;
+assert.equal(await identities.resolveWebAgentIdentity("liff"), null);
 session.lineUserId = EMP001.line_user_id;
-assert.equal(await scopes.agentScopeForLiffSession(), null, "plain employees have no AI tab");
+assert.equal(await identities.resolveWebAgentIdentity("liff"), null, "plain employees have no AI tab");
 session.lineUserId = EMP002.line_user_id;
-assert.equal((await scopes.agentScopeForLiffSession()).level, "team");
+assert.equal((await identities.resolveWebAgentIdentity("liff")).scope, "team");
+trialOrg.trial_ends_at = new Date(Date.now() - 86_400_000).toISOString();
+assert.equal(await identities.identityForLineUser(trialOwner.line_user_id), null, "an expired trial has no assistant");
+trialOrg.trial_ends_at = savedTrialEnd;
 
 // 11. Joining another company with an inactive row starts a new row; history stays behind.
 const EMP003 = byCode("EMP003");
@@ -268,9 +258,11 @@ assert.notEqual(moved.employee.id, EMP003.id);
 assert.equal(EMP003.org_id, demo.ORGANIZATION.id);
 assert.equal(EMP003.line_user_id, null);
 assert.equal((await approvals.applyDecision("registration", moved.employee.id, "approved", trialOwner.id)).ok, true);
-const trialScopeAfter = await scopes.agentScopeForEmployee(trialOwner);
-assert.ok(!trialScopeAfter.members.has(EMP003.id));
-assert.deepEqual(await payroll.run({ employee_code: moved.employee.employee_code }, trialScopeAfter), []);
+const movedRow = await data.getEmployeeByLineId(formerLine);
+assert.equal(movedRow.id, moved.employee.id);
+assert.equal(movedRow.org_id, trialOrg.id);
+assert.equal(demo.PAYROLLS.some((row) => row.employee_id === moved.employee.id), false, "the old company's payroll stays with the old row");
+assert.equal(demo.PAYROLLS.some((row) => row.employee_id === EMP003.id), true, "positive control: EMP003 had payroll history");
 
 // 12. A request card never goes to a reviewer who can no longer act on it.
 const tokenCount = demo.ACTION_TOKENS.length;
@@ -326,6 +318,8 @@ assert.deepEqual(grouped, []);
 const stranger = await lineEvent({ type: "message", source: { type: "user", userId: lineId(77) }, message: { type: "text", id: "m2", text: "payroll EMP001" } });
 assert.match(stranger[0].text, /ได้รับอนุมัติแล้ว/);
 const own = await lineEvent({ type: "message", source: { type: "user", userId: EMP001.line_user_id }, message: { type: "text", id: "m3", text: "leave balance EMP002" } });
-assert.doesNotMatch(own[0].text, /EMP002 leave balance/);
+assert.match(own[0].text, /เฉพาะหัวหน้างาน/, "plain employees are told the assistant is for supervisors and above");
+const lead = await lineEvent({ type: "message", source: { type: "user", userId: EMP002.line_user_id }, message: { type: "text", id: "m4", text: "leave balance EMP001" } });
+assert.match(lead[0].text, /ยังไม่ได้ตั้งค่า/, "a supervisor passes the gate (no model key in this check)");
 
-console.log("Tenant guard checks passed: name-based joining refused, decisions final and same-org only, invites end with their issuer, profile pay fields restricted, schedule notices scoped, assistant scoped, real session gate, cross-company re-apply, card routing, click-before-consume, token revocation, one-to-one bot; demo data only.");
+console.log("Tenant guard checks passed: name-based joining refused, decisions final and same-org only, invites end with their issuer, profile pay fields restricted, schedule notices scoped, assistant identity scoped, real session gate, cross-company re-apply, card routing, click-before-consume, token revocation, one-to-one bot; demo data only.");

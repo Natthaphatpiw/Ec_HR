@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { ArrowUp, Bot, Loader2, Sparkles, User } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowUp, Bot, Loader2, Plus, Sparkles, Square, User } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -11,15 +11,17 @@ interface Message {
   role: "user" | "assistant";
   content: string;
   toolsUsed?: string[];
+  reportUrl?: string;
 }
 
+const INITIAL_AI_MESSAGE: Message = { role: "assistant", content: "ถามข้อมูลการมาทำงาน การลา OT และตารางงานตามสิทธิ์ของคุณได้ แชตจำบริบทต่อเนื่อง และกดเริ่มแชตใหม่เพื่อเริ่มเรื่องใหม่ได้" };
+
 const SUGGESTIONS = [
-  "Who is late today?",
-  "Generate the May payroll summary",
-  "Suggest a shift schedule for next week",
-  "What is EMP001's leave balance?",
-  "Show me the top 3 KPI performers",
-  "Predict absenteeism for tomorrow",
+  "วันนี้มีใครบันทึกการมาสายบ้าง",
+  "สรุปคำขอลาเดือนนี้แยกตามสถานะ",
+  "รวมชั่วโมง OT ที่อนุมัติในเดือนนี้",
+  "แสดงตารางงานสัปดาห์หน้า",
+  "คุณช่วยงานบุคคลอะไรได้บ้าง",
 ];
 
 export function AiChat({
@@ -31,49 +33,81 @@ export function AiChat({
   employeeId?: string;
   compact?: boolean;
 }) {
-  const [messages, setMessages] = useState<Message[]>([
-    {
-      role: "assistant",
-      content:
-        "Hi, I'm EC AIHR Assistant. I can read live attendance, leave, payroll, and shift data for your organization. Ask me anything.",
-    },
-  ]);
+  const [messages, setMessages] = useState<Message[]>([INITIAL_AI_MESSAGE]);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
+  const [hydrating, setHydrating] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const retryRef = useRef<{ message: string; requestId: string } | null>(null);
+  const restoreGenerationRef = useRef(0);
+
+  const restore = useCallback(async (signal?: AbortSignal) => {
+    const generation = ++restoreGenerationRef.current;
+    const response = await fetch(`/api/ai/session?channel=${channel}`, { cache: "no-store", signal });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error ?? "โหลดประวัติแชตไม่สำเร็จ");
+    signal?.throwIfAborted();
+    if (generation !== restoreGenerationRef.current) return data.session.id as string;
+    setMessages([INITIAL_AI_MESSAGE, ...data.messages.map((item: { role: "user" | "assistant"; content: string; toolsUsed?: string[]; reportUrl?: string }) => ({ ...item }))]);
+    return data.session.id as string;
+  }, [channel]);
 
   useEffect(() => {
-    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
-  }, [messages, loading]);
+    const abort = new AbortController();
+    void restore(abort.signal).catch((error) => { if (!abort.signal.aborted) toast.error(error instanceof Error ? error.message : "โหลดประวัติแชตไม่สำเร็จ"); })
+      .finally(() => { if (!abort.signal.aborted) setHydrating(false); });
+    const refresh = () => { if (!abortRef.current && document.visibilityState === "visible") void restore().catch(() => undefined); };
+    window.addEventListener("focus", refresh); window.addEventListener("storage", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => { abort.abort(); abortRef.current?.abort(); window.removeEventListener("focus", refresh); window.removeEventListener("storage", refresh); document.removeEventListener("visibilitychange", refresh); };
+  }, [restore]);
+
+  useEffect(() => { scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" }); }, [messages, loading]);
+
+  async function newChat() {
+    abortRef.current?.abort(); abortRef.current = null; setLoading(false); setHydrating(true);
+    restoreGenerationRef.current += 1;
+    try {
+      const response = await fetch(`/api/ai/session?channel=${channel}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "reset" }) });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error ?? "เริ่มแชตใหม่ไม่สำเร็จ");
+      retryRef.current = null; setMessages([INITIAL_AI_MESSAGE]); setInput(""); setLoading(false);
+      try { localStorage.setItem("ec-aihr-chat-sync", String(Date.now())); } catch { /* Browser storage is optional. */ }
+    } catch (error) { toast.error(error instanceof Error ? error.message : "เริ่มแชตใหม่ไม่สำเร็จ"); }
+    finally { setHydrating(false); }
+  }
 
   async function send(text?: string) {
     const message = (text ?? input).trim();
-    if (!message || loading) return;
-    setInput("");
-    setMessages((m) => [...m, { role: "user", content: message }]);
-    setLoading(true);
+    if (!message || loading || hydrating || abortRef.current) return;
+    const abort = new AbortController(); abortRef.current = abort;
+    const requestId = retryRef.current?.message === message ? retryRef.current.requestId : crypto.randomUUID();
+    retryRef.current = { message, requestId }; setLoading(true);
     try {
-      const res = await fetch("/api/mastra/agent", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message, channel, employeeId }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error ?? "Agent error");
-      setMessages((m) => [
-        ...m,
-        { role: "assistant", content: data.response, toolsUsed: data.tools_used },
-      ]);
-    } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : "Failed to reach agent";
-      toast.error(msg);
-    } finally {
-      setLoading(false);
-    }
+      const initialSessionId = await restore(abort.signal);
+      abort.signal.throwIfAborted();
+      setInput(""); setMessages((current) => [...current, { role: "user", content: message }]);
+      const response = await fetch("/api/mastra/agent", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message, channel, employeeId, requestId }), signal: abort.signal });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error ?? "ตอบคำถามไม่สำเร็จ");
+      retryRef.current = null;
+      if (data.sessionId !== initialSessionId) await restore(abort.signal);
+      else setMessages((current) => [...current, { role: "assistant", content: data.response, toolsUsed: data.tools_used }]);
+      try { localStorage.setItem("ec-aihr-chat-sync", String(Date.now())); } catch { /* Browser storage is optional. */ }
+    } catch (error) {
+      if (!abort.signal.aborted) { toast.error(error instanceof Error ? error.message : "ตอบคำถามไม่สำเร็จ"); await restore().catch(() => undefined); setInput(message); }
+    } finally { if (abortRef.current === abort) { abortRef.current = null; setLoading(false); } }
   }
 
   return (
     <div className={cn("flex flex-col", compact ? "h-[calc(100vh-180px)]" : "h-[calc(100vh-160px)]")}>
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <span className="text-xs text-navy-500">ผู้ช่วย AI สำหรับงานบุคคล</span>
+        <Button type="button" variant="outline" size="sm" disabled={hydrating} onClick={() => void newChat()}><Plus className="h-3.5 w-3.5" />เริ่มแชตใหม่</Button>
+      </div>
+      {hydrating && <p role="status" className="mb-2 text-xs text-navy-500">กำลังโหลดประวัติแชต</p>}
       <div ref={scrollRef} className="flex-1 space-y-4 overflow-y-auto px-1 pb-4">
         {messages.map((m, i) => (
           <Bubble key={i} message={m} />
@@ -81,7 +115,7 @@ export function AiChat({
         {loading && (
           <div className="flex items-center gap-3 px-2 text-sm text-navy-500">
             <Loader2 className="h-4 w-4 animate-spin" />
-            EC AIHR is thinking...
+            กำลังค้นและตรวจสอบข้อมูล
           </div>
         )}
       </div>
@@ -89,7 +123,7 @@ export function AiChat({
       {messages.length <= 1 && (
         <div className="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
           {SUGGESTIONS.map((s) => (
-            <button
+            <Button type="button" variant="outline" disabled={hydrating || loading}
               key={s}
               onClick={() => send(s)}
               className="rounded-lg border border-navy-100 bg-white p-3 text-left text-sm text-navy-700 transition-colors hover:border-orange-200 hover:bg-orange-50"
@@ -98,7 +132,7 @@ export function AiChat({
                 <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-orange-500" />
                 <span>{s}</span>
               </div>
-            </button>
+            </Button>
           ))}
         </div>
       )}
@@ -113,14 +147,14 @@ export function AiChat({
               send();
             }
           }}
-          placeholder="Ask anything — payroll, schedule, leave balance, attendance..."
+          placeholder="ถามข้อมูลและระบุช่วงวันที่ที่ต้องการ"
           className="min-h-[44px] resize-none border-0 px-2 py-2 shadow-none focus-visible:ring-0"
         />
         <div className="flex items-center justify-between border-t border-navy-100 px-2 pt-2">
-          <span className="text-[11px] text-navy-400">Powered by Claude Sonnet 4.6 via Mastra</span>
-          <Button onClick={() => send()} disabled={loading || !input.trim()} size="sm">
-            <ArrowUp className="h-3.5 w-3.5" />
-            Send
+          <span className="text-[11px] text-navy-400">ข้อมูลตามสิทธิ์ของคุณ · แชตจำบริบทต่อเนื่อง</span>
+          <Button onClick={() => loading ? abortRef.current?.abort() : void send()} disabled={hydrating || (!loading && !input.trim())} size="sm">
+            {loading ? <Square className="h-3.5 w-3.5" /> : <ArrowUp className="h-3.5 w-3.5" />}
+            {loading ? "หยุด" : "ส่ง"}
           </Button>
         </div>
       </div>
@@ -152,12 +186,12 @@ function Bubble({ message }: { message: Message }) {
         </div>
         {message.toolsUsed && message.toolsUsed.length > 0 && (
           <div className="flex flex-wrap gap-1 px-1">
-            {message.toolsUsed.map((tool) => (
+            {message.toolsUsed.slice(0, 1).map((tool) => (
               <span
                 key={tool}
                 className="rounded-full border border-navy-100 bg-navy-50 px-2 py-0.5 text-[10px] text-navy-500"
               >
-                {tool}
+                ตรวจสอบข้อมูลจากระบบแล้ว
               </span>
             ))}
           </div>

@@ -23,6 +23,7 @@ import type {
   Payroll,
   PerformanceReview,
 } from "@/lib/types";
+import { bangkokDateKey } from "@/lib/utils";
 
 export interface AnalyticsDailyAttendance {
   date: string;
@@ -203,9 +204,9 @@ export async function getWorkforceAnalytics(
   const performanceReviews = allReviews.filter((row) => employeeIds.has(row.employee_id));
 
   const asOfDate =
-    attendance.find((row) => row.type === "in")?.timestamp.slice(0, 10) ??
+    (attendance.find((row) => row.type === "in") ? bangkokDateKey(attendance.find((row) => row.type === "in")!.timestamp) : undefined) ??
     payrolls[0]?.month_year.concat("-28") ??
-    new Date().toISOString().slice(0, 10);
+    bangkokDateKey();
   const { rangeStart, rangeEnd, days } = resolveWorkforceAnalyticsRange({
     defaultEndDate: asOfDate,
     days: options.days,
@@ -222,7 +223,7 @@ export async function getWorkforceAnalytics(
   const employeeMap = new Map(employees.map((employee) => [employee.id, employee]));
 
   const rangeAttendance = attendance.filter((row) =>
-    within(row.timestamp.slice(0, 10), rangeStart, rangeEnd),
+    within(bangkokDateKey(row.timestamp), rangeStart, rangeEnd),
   );
   const rangeShifts = employeeShifts.filter((row) => within(row.date, rangeStart, rangeEnd));
   const rangeLeaves = leaveRequests.filter(
@@ -240,7 +241,7 @@ export async function getWorkforceAnalytics(
   const checkInsByDate = new Map<string, Map<string, AttendanceLog>>();
   for (const log of rangeAttendance) {
     if (log.type !== "in" || !activeIds.has(log.employee_id)) continue;
-    const date = log.timestamp.slice(0, 10);
+    const date = bangkokDateKey(log.timestamp);
     const byEmployee = checkInsByDate.get(date) ?? new Map<string, AttendanceLog>();
     if (!byEmployee.has(log.employee_id)) byEmployee.set(log.employee_id, log);
     checkInsByDate.set(date, byEmployee);

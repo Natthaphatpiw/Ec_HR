@@ -1,6 +1,7 @@
 import { z } from "zod";
+import { DEFAULT_AI_MODEL } from "@/lib/ai/config";
 
-export const WORKFORCE_ASSISTANT_MODEL = "gpt-5.6-luna";
+export const WORKFORCE_ASSISTANT_MODEL = DEFAULT_AI_MODEL;
 export const WORKFORCE_ASSISTANT_TIMEZONE = "Asia/Bangkok";
 
 const metricSchema = z.object({
@@ -73,6 +74,7 @@ export type WorkforceAssistantOutput = z.infer<typeof workforceAssistantOutputSc
 
 export const workforceAssistantRequestSchema = z.object({
   message: z.string().trim().min(1).max(4000),
+  requestId: z.string().trim().min(1).max(160).optional(),
   previousResponseId: z.string().trim().min(1).max(160).nullable().optional(),
   continuationToken: z.string().trim().min(1).max(2000).nullable().optional(),
 });

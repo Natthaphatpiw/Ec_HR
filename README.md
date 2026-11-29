@@ -5,9 +5,15 @@
 > Clock-in, leave, payroll, shifts, and an AI assistant — all running inside the LINE app your team
 > already uses every day.
 
-**Status:** v1.1 reference implementation. Ships with mock data and deterministic AI fallbacks so
-the landing page, authenticated dashboard, LIFF flows, AI chat, and LINE webhook work locally
-without configuring Supabase, LINE, OpenAI, or Anthropic.
+**Status:** Working-tree supervisor webapp and shared OpenAI agent update (2026-10-08).
+LINE web login resolves each active supervisor's organization and team. AI uses OpenAI Agents SDK,
+read-only scoped SQL, and one durable chat session per user. No live deployment or migration has been run.
+
+Setup and SQL/env steps: [Supervisor Webapp Setup](docs/SUPERVISOR-WEBAPP-SETUP-TH.md).
+Customer capabilities and examples: [AI Customer Guide](docs/AI-ASSISTANT-CUSTOMER-GUIDE-TH.md).
+LINE/LIFF login caching, Redis connection, session expiry and verification: [LINE Login Performance](docs/LINE-LOGIN-PERFORMANCE-TH.md).
+Core HR demo screens work without provider credentials; AI chat requires an OpenAI key and reports
+setup unavailable rather than inventing records when no key is configured.
 
 ---
 
@@ -21,9 +27,9 @@ without configuring Supabase, LINE, OpenAI, or Anthropic.
 | Maps             | Leaflet + react-leaflet (geofence visualization) |
 | i18n             | next-intl (EN / TH / ZH)                        |
 | Database         | Supabase Postgres (RLS enabled; server data layer uses service role) |
-| Auth             | Signed web owner session + server-verified LINE ID-token session |
+| Auth             | LINE OAuth web/member sessions + optional legacy owner login + verified LIFF sessions |
 | LINE             | Messaging API + Rich Menu + LIFF v2 + Webhook   |
-| AI               | OpenAI Responses workforce assistant + legacy Mastra-style LINE agent |
+| AI               | OpenAI Agents SDK / Responses, gpt-6.1-sol, scoped SQL and Supabase chat sessions |
 | Deployment       | Vercel + Supabase                               |
 
 ---
@@ -111,6 +117,7 @@ and is only for the Northstar Electronics demo tenant:
 \i supabase/migrations/v5_analytics_geofence_payroll.sql
 \i supabase/migrations/v6_workforce_assistant_reports.sql -- optional: durable live-tenant AI reports
 \i supabase/migrations/v7_workforce_assistant_quota.sql -- recommended: shared OpenAI cost quota
+\i supabase/migrations/v8_ai_credit_packages.sql -- three sellable plans + monthly AI credits
 ```
 
 Or copy-paste each file's contents into the SQL editor.
@@ -122,6 +129,7 @@ NEXT_PUBLIC_SUPABASE_URL=https://<project>.supabase.co
 NEXT_PUBLIC_SUPABASE_ANON_KEY=<anon key>
 SUPABASE_SERVICE_ROLE_KEY=<service role key>
 DEMO_MODE=false
+AI_CREDITS_ENFORCED=true
 DASHBOARD_AUTH_USERNAME=<organization owner username>
 DASHBOARD_AUTH_PASSWORD=<strong password>
 DASHBOARD_SESSION_SECRET=<at least 32 random characters>
@@ -198,39 +206,30 @@ Build two Rich Menus:
 Switch menus per user with the LINE `richmenu/<menuId>/user/<userId>` API after binding completes
 in `/liff/onboard`.
 
-### 5. AI assistants
+### 5. Supervisor web login and AI
 
-The authenticated web dashboard uses OpenAI Responses with structured output and the
-`gpt-5.6-luna` model:
+Configure LINE Login channel ID/secret, callback URL and DASHBOARD_SESSION_SECRET for the webapp.
+The callback is `/api/auth/line/callback`. LINE sessions resolve tenant and current roster from
+employees, rather than DASHBOARD_ORG_ID. Optional legacy owner credentials retain their existing path.
 
-```bash
-OPENAI_API_KEY=sk-...
+Apply `supabase/migrations/v9_supervisor_agent_sessions.sql` after the existing migrations. It
+creates durable session/turn RPCs, a full authoritative scope RPC, and a SELECT executor running
+as a restricted reader over safe scoped snapshots. Run it yourself in Supabase SQL Console; do
+not reseed an existing production database.
+
+```dotenv
+OPENAI_API_KEY=<your OpenAI project key>
+AI_MODEL=gpt-6.1-sol
+AI_CHAT_IDLE_TTL_SECONDS=28800
+AI_CHAT_MAX_AGE_SECONDS=604800
+OPENAI_STORE_RESPONSES=false
 ```
 
-Without this key, `/dashboard/ai-assistant` still answers common workforce questions from the
-same JSON source deterministically. Generated report pages render validated React/Recharts data;
-raw model HTML is never executed.
-
-The synthetic JSON demo keeps OpenAI responses for multi-turn chat. Live tenant processing is
-stateless and audit persistence is off by default. Enable `OPENAI_STORE_RESPONSES=true` and/or
-`WORKFORCE_ASSISTANT_AUDIT_ENABLED=true` only after defining the organization's PDPA/DPA,
-retention, and deletion policy. For an internet-facing Vercel deployment, apply migration v7 and
-set `WORKFORCE_ASSISTANT_SHARED_RATE_LIMIT=true` plus
-`WORKFORCE_ASSISTANT_SHARED_RATE_LIMIT_REQUIRED=true`. The shared minute/day quota is atomic
-across regions and fails closed if unavailable; concurrency remains a per-instance latency guard.
-
-The existing LINE/LIFF agent can additionally use Anthropic:
-
-```bash
-ANTHROPIC_API_KEY=sk-ant-...
-```
-
-The agent in `src/lib/mastra/agent.ts` calls Claude Sonnet 4.6 with the eight tools defined in
-`src/lib/mastra/tools.ts`. Without a key, it falls back to deterministic intent routing so demos
-still work.
-
-To swap in `@mastra/core` formally, replace `runAnthropic` with a Mastra workflow that uses the
-same tool list — the tool signatures are already Mastra-compatible.
+Web, LIFF and LINE use the same actor-scoped memory, with one active session, 8-hour idle expiry,
+7-day absolute expiry and atomic reset. OpenAI provider storage is separate from app memory.
+Only read queries are available to the model, with up to 3 executions, 6 agent turns and grounded
+structured output. Anthropic and the old mock prediction/schedule tools are no longer used.
+See the setup guide for required LINE/DB/session env, credits, quota and platform constraints.
 
 ---
 
@@ -269,7 +268,7 @@ same tool list — the tool signatures are already Mastra-compatible.
 | `/liff/my-attendance`  | Personal weekly + monthly history                      |
 | `/liff/request-leave`  | Leave request form + balance                           |
 | `/liff/request-ot`     | OT request form + Thai labor-law calc                  |
-| `/liff/payslip`        | Latest + past payroll snapshots and Thai tax/SSO detail |
+| `/liff/payslip`        | Latest + past payroll snapshots, Thai tax/SSO detail, and authorized PDF download |
 | `/liff/ai-chat`        | Chat with EC AIHR Assistant inside LINE                |
 | `/liff/team`           | Supervisor view: team attendance today                 |
 | `/liff/analytics`      | Supervisor/HR/executive team or organization analytics |
@@ -277,10 +276,13 @@ same tool list — the tool signatures are already Mastra-compatible.
 
 ### API
 
+New: `GET /api/auth/line/login`, `GET /api/auth/line/callback`, `GET /api/ai/session`, and `POST /api/ai/session` (atomic reset). All chat actor/session scope comes from server-verified identity.
+
 | Route                  | Method | Description                                          |
 | ---------------------- | ------ | ---------------------------------------------------- |
 | `/api/line/webhook`    | POST   | LINE Messaging API webhook (signature-verified)      |
 | `/api/mastra/agent`    | POST   | `{ message, employeeId?, channel? }` → agent reply   |
+| `/api/payslips/[payrollId]/pdf` | GET | Authorized on-demand employee payslip PDF |
 | `/api/analytics/export`| GET    | Authorized Excel export by dataset and date window    |
 | `/api/liff/session`    | POST   | Verify LINE ID token and issue signed HttpOnly session |
 | `/api/workforce-assistant` | POST | Authorized streamed OpenAI/fallback workforce answer |
@@ -289,75 +291,43 @@ same tool list — the tool signatures are already Mastra-compatible.
 
 ## EC AIHR Assistant
 
-The web assistant receives the validated workforce context and the `Asia/Bangkok` timezone. Live
-tenants use the current Bangkok date per request; the frozen JSON demo uses its latest source date
-`2026-07-15`. It resolves phrases such as “เมื่อวาน” and “เมื่อ 2 วันที่แล้ว”, streams a concise
-answer, and can link to a safe report page with charts.
-Attendance signals are described neutrally; they are not used to label character, diligence, or
-employee quality.
+A shared OpenAI Agents SDK runtime uses the Responses API with `gpt-6.1-sol`, medium reasoning,
+standard mode, auto reasoning summary, default service tier, medium text verbosity and disabled
+tracing. Model-generated SQL is parsed and constrained before a service-role-only RPC rechecks
+the actor and derives the current scope. The reader role never inherits service-role privileges.
 
-### Legacy LINE agent tools
+Supported catalog: employees, attendance, leave, overtime, contact requests, LIFF schedule entries,
+and organization-authorized payroll snapshots. No writes, external web search, unrestricted SQL,
+character judgments, automated pay actions, or absenteeism predictions are exposed.
 
-Defined in `src/lib/mastra/tools.ts`. All eight tools are registered with the Anthropic API as
-tool definitions, so Claude can call them autonomously. Each one reads from the same data layer
-the dashboards do.
-
-| Tool                       | Purpose                                                  |
-| -------------------------- | -------------------------------------------------------- |
-| `get_employee`             | Look up by code or LINE user ID                          |
-| `list_attendance`          | Recent clock-in/out records                              |
-| `get_leave_balance`        | Annual / sick / personal balance                         |
-| `list_pending_approvals`   | Leave + OT awaiting decision                             |
-| `get_payroll_summary`      | Monthly base / OT / SSF / tax / net                      |
-| `suggest_shift_schedule`   | AI-generated rotation suggestions                        |
-| `predict_absenteeism`      | Risk score for next-day no-shows                         |
-| `draft_announcement`       | Compose a LINE broadcast in EN/TH/ZH                     |
-
-### Example prompts
-
-Try these in the dashboard's `Ask AI` page or in the LIFF chat:
+Example prompts:
 
 ```text
-- What is EMP001's leave balance?
-- Show me today's attendance.
-- Who is late today?
-- Generate the May payroll for EMP001.
-- Suggest a shift schedule for Production next week.
-- Are there any pending approvals right now?
-- Draft a Songkran holiday announcement in Thai.
+How many active employees are in my team, grouped by department?
+Show recorded late check-ins between 2026-10-01 and 2026-10-07.
+Summarize approved overtime hours for September 2026.
+List pending leave requests in my authorized scope.
+Compare recorded net payroll for 2026-08 and 2026-09. (Organization admins only.)
+Then show only the Production department.
 ```
 
-The legacy fallback agent (no Anthropic key) handles its supported prompts deterministically.
-With an Anthropic key, Claude calls the tools and synthesizes natural-language answers in the
-user's language. The web workforce assistant uses `OPENAI_API_KEY` independently.
+Verification:
 
-### Test cases
-
-```text
-1. "What is EMP001's leave balance?"
-   → Tool: get_leave_balance(employee_code: "EMP001")
-   → Reply mentions Annual remaining, Sick remaining, Personal remaining.
-
-2. "Who is late today?"
-   → Tool: list_attendance(date: "2026-05-09")
-   → Reply lists 1–3 employees with status: late.
-
-3. "Generate the May payroll for EMP001."
-   → Tool: get_payroll_summary(employee_code: "EMP001", month_year: "2026-05")
-   → Reply shows base, OT, deductions, net pay in baht.
-
-4. "Suggest a shift schedule for Production."
-   → Tool: suggest_shift_schedule(department: "Production")
-   → Reply lists 3 actionable suggestions.
-
-5. "Pending approvals?"
-   → Tool: list_pending_approvals
-   → Reply: "X leave + Y overtime requests waiting".
-
-6. "Draft a Songkran message in Thai."
-   → Tool: draft_announcement(topic: "Songkran holiday", language: "th")
-   → Reply with full Thai broadcast text.
+```bash
+npm run type-check
+npm run check:dashboard-auth
+npm run check:workforce-guardrails
+npm run check:workforce-analytics
+npm run check:ai-agent
+npm run check:ai-sql-sessions
+# Optional isolated PostgreSQL/ACL suite, requires a local PGlite package:
+PGLITE_MODULE_PATH=<absolute PGlite package path> npm run check:ai-postgres
+npm run build
 ```
+
+The SDK test uses a synthetic Model and SQL transport, not an API key. PGlite tests real PostgreSQL
+DDL/PLpgSQL/ACL/session behavior, but its WASM timer does not establish native PostgREST timeout
+cancellation; v9 records the required function-timeout hoisting configuration.
 
 ---
 
@@ -471,7 +441,3 @@ supabase/
 ## License
 
 Proprietary. © 2026 eCloudtec Thailand.
-
-### LINE LIFF login cache
-
-Redis-backed login sessions reuse verified LINE identities across LIFF pages, with a 7-day absolute limit and 24-hour idle expiry. Connect the existing Redis resource to the Vercel project; both Upstash KV REST envs and REDIS_URL are supported. See [LINE Login Performance](docs/LINE-LOGIN-PERFORMANCE-TH.md) for setup, tests and the optional v10 index SQL.

@@ -6,7 +6,7 @@ import { guardLiffPage } from "@/components/liff/page-guard";
 import { EmployeeSchedule } from "@/components/liff/schedule-employee";
 import { SupervisorSchedule } from "@/components/liff/schedule-supervisor";
 import { Card, CardContent } from "@/components/ui/card";
-import { cn } from "@/lib/utils";
+import { bangkokDateKey, cn } from "@/lib/utils";
 import { listScheduleEntries, listScheduleEntriesForTeam } from "@/lib/data";
 import { activeTeamOf } from "@/lib/liff-actor";
 import type { Employee } from "@/lib/types";
@@ -17,7 +17,7 @@ interface SearchParams {
 }
 
 function mondayOf(dateStr?: string): string {
-  const base = dateStr ? new Date(dateStr + "T00:00:00Z") : new Date();
+  const base = new Date((dateStr ?? bangkokDateKey()) + "T00:00:00Z");
   const dow = base.getUTCDay();
   const offset = dow === 0 ? -6 : 1 - dow;
   const monday = new Date(base);
