@@ -25,12 +25,8 @@ interface Balance {
   personal: { used: number; total: number };
 }
 
-export function LeaveForm({ balance, employeeId, lineUserId }: {
-  balance: Balance;
-  employeeId?: string;
-  /** Verified by the server session; the form never asks the LINE SDK for it. */
-  lineUserId?: string;
-}) {
+// The server action identifies the employee from the verified LINE session.
+export function LeaveForm({ balance }: { balance: Balance }) {
   const t = useTranslations("liff.requestLeave");
   const [type, setType] = useState<"annual" | "sick" | "maternity" | "personal">("annual");
   const [from, setFrom] = useState("");
@@ -45,8 +41,6 @@ export function LeaveForm({ balance, employeeId, lineUserId }: {
       return;
     }
     const fd = new FormData();
-    if (lineUserId) fd.set("lineUserId", lineUserId);
-    if (employeeId) fd.set("employeeId", employeeId);
     fd.set("leaveType", type);
     fd.set("startDate", from);
     fd.set("endDate", to);

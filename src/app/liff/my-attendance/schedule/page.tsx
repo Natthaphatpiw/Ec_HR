@@ -7,11 +7,9 @@ import { EmployeeSchedule } from "@/components/liff/schedule-employee";
 import { SupervisorSchedule } from "@/components/liff/schedule-supervisor";
 import { Card, CardContent } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
-import {
-  listScheduleEntries,
-  listScheduleEntriesForTeam,
-  listTeamForSupervisor,
-} from "@/lib/data";
+import { listScheduleEntries, listScheduleEntriesForTeam } from "@/lib/data";
+import { activeTeamOf } from "@/lib/liff-actor";
+import type { Employee } from "@/lib/types";
 
 interface SearchParams {
   view?: string;
@@ -59,7 +57,7 @@ export default async function SchedulePage({
         )}
 
         {view === "team" ? (
-          <TeamView supervisorId={me.id} supervisorName={me.name_th ?? me.name_en ?? me.id} weekStart={weekStart} weekEnd={weekEnd} />
+          <TeamView supervisor={me} supervisorName={me.name_th ?? me.name_en ?? me.id} weekStart={weekStart} weekEnd={weekEnd} />
         ) : (
           <OwnView employeeId={me.id} employeeName={me.name_th ?? me.name_en ?? me.id} weekStart={weekStart} weekEnd={weekEnd} />
         )}
@@ -129,7 +127,6 @@ async function OwnView({
   const entries = await listScheduleEntries(employeeId, weekStart, addDays(weekStart, 6));
   return (
     <EmployeeSchedule
-      employeeId={employeeId}
       employeeName={employeeName}
       weekStart={weekStart}
       entries={entries}
@@ -138,23 +135,26 @@ async function OwnView({
 }
 
 async function TeamView({
-  supervisorId,
+  supervisor,
   supervisorName,
   weekStart,
   weekEnd,
 }: {
-  supervisorId: string;
+  supervisor: Employee;
   supervisorName: string;
   weekStart: string;
   weekEnd: string;
 }) {
-  const [team, entries] = await Promise.all([
-    listTeamForSupervisor(supervisorId),
-    listScheduleEntriesForTeam(supervisorId, weekStart, weekEnd),
+  // Same roster the assignment action accepts: active members of this org.
+  const [team, teamEntries] = await Promise.all([
+    activeTeamOf(supervisor),
+    listScheduleEntriesForTeam(supervisor.id, weekStart, weekEnd),
   ]);
+  const members = new Set(team.map((member) => member.id));
+  const entries = teamEntries.filter((entry) => members.has(entry.employee_id));
   return (
     <SupervisorSchedule
-      supervisor={{ id: supervisorId, name: supervisorName }}
+      supervisor={{ id: supervisor.id, name: supervisorName }}
       weekStart={weekStart}
       team={team.map((e) => ({
         id: e.id,

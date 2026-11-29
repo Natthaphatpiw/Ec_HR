@@ -11,11 +11,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
 import { submitContactRequest } from "@/app/liff/ai-chat/contact-actions";
 
-export function ContactForm({ employeeId, lineUserId }: {
-  employeeId?: string;
-  /** Verified by the server session; the form never asks the LINE SDK for it. */
-  lineUserId?: string;
-}) {
+// The server action identifies the employee from the verified LINE session.
+export function ContactForm() {
   const [date, setDate] = useState("");
   const [timeStart, setTimeStart] = useState("13:00");
   const [timeEnd, setTimeEnd] = useState("13:30");
@@ -25,8 +22,6 @@ export function ContactForm({ employeeId, lineUserId }: {
 
   function submit() {
     const fd = new FormData();
-    if (lineUserId) fd.set("lineUserId", lineUserId);
-    if (employeeId) fd.set("employeeId", employeeId);
     fd.set("date", date);
     fd.set("timeStart", timeStart);
     fd.set("timeEnd", timeEnd);

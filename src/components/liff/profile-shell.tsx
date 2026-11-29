@@ -25,16 +25,11 @@ import {
   type ProfileBundle,
   type PublicEmployee,
 } from "@/app/liff/profile/actions";
+import { canEditProfileField, type ProfileEditorRole, type ProfileFieldKey } from "@/lib/profile-policy";
 
-type View = { mode: "self" } | { mode: "team-list" } | { mode: "edit"; target: PublicEmployee; permission: "self" | "supervisor" | "hr" };
+type View = { mode: "self" } | { mode: "team-list" } | { mode: "edit"; target: PublicEmployee; permission: ProfileEditorRole };
 
-export function ProfileShell({
-  bundle,
-  lineUserId,
-}: {
-  bundle: ProfileBundle;
-  lineUserId: string;
-}) {
+export function ProfileShell({ bundle }: { bundle: ProfileBundle }) {
   const [view, setView] = useState<View>({ mode: "self" });
   const [me, setMe] = useState<PublicEmployee>(bundle.me);
 
@@ -43,7 +38,6 @@ export function ProfileShell({
       <ProfileEditForm
         target={view.target}
         permission={view.permission}
-        lineUserId={lineUserId}
         onCancel={() => {
           if (view.target.id === me.id) setView({ mode: "self" });
           else setView({ mode: "team-list" });
@@ -63,7 +57,7 @@ export function ProfileShell({
         team={bundle.team}
         onBack={() => setView({ mode: "self" })}
         onSelect={async (id) => {
-          const res = await loadEmployeeForEdit(lineUserId, id);
+          const res = await loadEmployeeForEdit(id);
           if (!res.ok) {
             toast.error("ไม่สามารถเปิดโปรไฟล์นี้ได้");
             return;
@@ -82,7 +76,7 @@ export function ProfileShell({
         size="lg"
         className="w-full"
         onClick={async () => {
-          const res = await loadEmployeeForEdit(lineUserId, me.id);
+          const res = await loadEmployeeForEdit(me.id);
           if (!res.ok) return toast.error("ไม่สามารถเปิดหน้าแก้ไขได้");
           setView({ mode: "edit", target: res.target, permission: res.permission });
         }}
@@ -240,16 +234,16 @@ function TeamList({
 function ProfileEditForm({
   target,
   permission,
-  lineUserId,
   onCancel,
   onSaved,
 }: {
   target: PublicEmployee;
-  permission: "self" | "supervisor" | "hr";
-  lineUserId: string;
+  permission: ProfileEditorRole;
   onCancel: () => void;
   onSaved: (updated: PublicEmployee) => void;
 }) {
+  const can = (field: ProfileFieldKey) => canEditProfileField(permission, field);
+  const canEditJob = can("department") || can("position") || can("job_title") || can("shift_group");
   const [nameTh, setNameTh] = useState(target.name_th ?? "");
   const [nameEn, setNameEn] = useState(target.name_en ?? "");
   const [nickname, setNickname] = useState(target.nickname ?? "");
@@ -292,12 +286,13 @@ function ProfileEditForm({
     fd.set("phone", phone.trim());
     fd.set("address", address.trim());
     fd.set("emergencyContact", emergencyContact.trim());
-    fd.set("bankAccount", bankAccount.trim());
-    fd.set("department", department.trim());
-    fd.set("position", position.trim());
-    fd.set("jobTitle", jobTitle.trim());
-    fd.set("shiftGroup", shiftGroup.trim());
-    fd.set("baseSalary", baseSalary.trim());
+    // Only fields this editor may change are sent; the server enforces the same rule.
+    if (can("bank_account")) fd.set("bankAccount", bankAccount.trim());
+    if (can("department")) fd.set("department", department.trim());
+    if (can("position")) fd.set("position", position.trim());
+    if (can("job_title")) fd.set("jobTitle", jobTitle.trim());
+    if (can("shift_group")) fd.set("shiftGroup", shiftGroup.trim());
+    if (can("base_salary")) fd.set("baseSalary", baseSalary.trim());
     fd.set("homeLat", homeLat.trim());
     fd.set("homeLng", homeLng.trim());
     fd.set("homeLocationLabel", homeLabel.trim());
@@ -305,7 +300,7 @@ function ProfileEditForm({
     if (reason.trim()) fd.set("reason", reason.trim());
 
     startTransition(async () => {
-      const res = await submitProfilePatch(lineUserId, target.id, fd);
+      const res = await submitProfilePatch(target.id, fd);
       if (!res.ok || !res.employee) {
         toast.error(res.message);
         return;
@@ -320,7 +315,7 @@ function ProfileEditForm({
         <span>กำลังแก้ไข:</span>
         <span className="font-semibold text-navy-900">{target.name_th ?? target.name_en ?? "—"}</span>
         <Badge variant={permission === "self" ? "info" : permission === "hr" ? "success" : "warning"}>
-          {permission === "self" ? "ตัวเอง" : permission === "hr" ? "HR" : "หัวหน้า"}
+          {permission === "self" ? "ตัวเอง" : permission === "hr" ? "HR / เจ้าของ" : "หัวหน้า"}
         </Badge>
       </div>
 
@@ -355,31 +350,48 @@ function ProfileEditForm({
             </FieldRow>
           </Section>
 
-          <Section title="งานและเงินเดือน">
-            <FieldRow label="แผนก">
-              <Input value={department} onChange={(e) => setDepartment(e.target.value)} />
-            </FieldRow>
-            <FieldRow label="ตำแหน่ง">
-              <Input value={position} onChange={(e) => setPosition(e.target.value)} />
-            </FieldRow>
-            <FieldRow label="ตำแหน่งเสริม">
-              <Input value={jobTitle} onChange={(e) => setJobTitle(e.target.value)} />
-            </FieldRow>
-            <FieldRow label="กะ">
-              <Input value={shiftGroup} onChange={(e) => setShiftGroup(e.target.value)} />
-            </FieldRow>
-            <FieldRow label="เงินเดือน">
-              <Input
-                type="number"
-                inputMode="decimal"
-                value={baseSalary}
-                onChange={(e) => setBaseSalary(e.target.value)}
-              />
-            </FieldRow>
-            <FieldRow label="บัญชีธนาคาร">
-              <Input value={bankAccount} onChange={(e) => setBankAccount(e.target.value)} />
-            </FieldRow>
-          </Section>
+          {(canEditJob || can("base_salary") || can("bank_account")) && (
+            <Section title={can("base_salary") ? "งานและเงินเดือน" : canEditJob ? "งาน" : "บัญชีรับเงินเดือน"}>
+              {can("department") && (
+                <FieldRow label="แผนก">
+                  <Input value={department} onChange={(e) => setDepartment(e.target.value)} />
+                </FieldRow>
+              )}
+              {can("position") && (
+                <FieldRow label="ตำแหน่ง">
+                  <Input value={position} onChange={(e) => setPosition(e.target.value)} />
+                </FieldRow>
+              )}
+              {can("job_title") && (
+                <FieldRow label="ตำแหน่งเสริม">
+                  <Input value={jobTitle} onChange={(e) => setJobTitle(e.target.value)} />
+                </FieldRow>
+              )}
+              {can("shift_group") && (
+                <FieldRow label="กะ">
+                  <Input value={shiftGroup} onChange={(e) => setShiftGroup(e.target.value)} />
+                </FieldRow>
+              )}
+              {can("base_salary") && (
+                <FieldRow label="เงินเดือน">
+                  <Input
+                    type="number"
+                    inputMode="decimal"
+                    value={baseSalary}
+                    onChange={(e) => setBaseSalary(e.target.value)}
+                  />
+                </FieldRow>
+              )}
+              {can("bank_account") && (
+                <FieldRow label="บัญชีธนาคาร">
+                  <Input value={bankAccount} onChange={(e) => setBankAccount(e.target.value)} />
+                </FieldRow>
+              )}
+              {!canEditJob && (
+                <p className="text-[11px] text-navy-500">แผนก ตำแหน่ง และเงินเดือนแก้ไขได้โดย HR หรือเจ้าของบริษัท</p>
+              )}
+            </Section>
+          )}
 
           <Section title="ตำแหน่ง / พิกัด">
             <div className="flex items-center gap-2 rounded-md border border-navy-100 bg-navy-50/40 p-2.5 text-[11px] text-navy-600">

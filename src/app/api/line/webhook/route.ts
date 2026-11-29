@@ -1,13 +1,14 @@
 import { NextResponse } from "next/server";
 import { runAgent } from "@/lib/mastra/agent";
-import { consumeActionToken, getEmployeeByLineId } from "@/lib/data";
+import { agentScopeForLineUser } from "@/lib/mastra/scope";
+import { consumeActionToken, getEmployeeByLineId, inspectActionToken } from "@/lib/data";
 import {
   type LineEvent,
   replyFlex,
   replyText,
   verifyLineSignature,
 } from "@/lib/line/client";
-import { applyDecision } from "@/lib/line/approvals";
+import { applyDecision, authorizeApprover } from "@/lib/line/approvals";
 import { buildDecisionResultCard, rejectionReasonQuickReply } from "@/lib/line/flex";
 import {
   hasPendingRejection,
@@ -76,20 +77,37 @@ async function handlePostback(ev: LineEvent) {
   const kind = params.get("kind") as ActionTokenKind | null;
   const tokenStr = params.get("token");
 
-  if (!action || !kind || !tokenStr) {
+  if ((action !== "approve" && action !== "reject") || !kind || !tokenStr) {
     await replyText(replyToken, "ลิงก์ไม่ถูกต้อง");
     return;
   }
 
   const me = await getEmployeeByLineId(userId);
-  const consumed = await consumeActionToken(tokenStr, me?.id ?? null);
-  if (!consumed.ok) {
-    await replyText(replyToken, `ไม่สามารถดำเนินการได้: ${consumed.reason}`);
+  // Check the card and the approver BEFORE using the card up, so a refused
+  // click (for example during an expired trial) leaves it usable afterwards.
+  const card = await inspectActionToken(tokenStr, me?.id ?? null);
+  if (!card.ok) {
+    await replyText(replyToken, `ไม่สามารถดำเนินการได้: ${tokenFailureText(card.reason)}`);
     return;
   }
+  if (card.token.kind !== kind || card.token.action !== action) {
+    await replyText(replyToken, "ลิงก์ไม่ถูกต้อง");
+    return;
+  }
+  const allowed = await authorizeApprover(card.token.kind, card.token.request_id, me?.id);
+  if (!allowed.ok) {
+    await replyText(replyToken, `ไม่สามารถดำเนินการได้: ${allowed.reason}`);
+    return;
+  }
+  const consumed = await consumeActionToken(tokenStr, me?.id ?? null);
+  if (!consumed.ok) {
+    await replyText(replyToken, `ไม่สามารถดำเนินการได้: ${tokenFailureText(consumed.reason)}`);
+    return;
+  }
+  const requestKind = consumed.token.kind;
 
   if (action === "approve") {
-    const result = await applyDecision(kind, consumed.token.request_id, "approved", me?.id ?? "system");
+    const result = await applyDecision(requestKind, consumed.token.request_id, "approved", allowed.approver.id);
     if (!result.ok) {
       await replyText(replyToken, `ไม่สามารถอนุมัติได้: ${result.reason}`);
       return;
@@ -97,26 +115,21 @@ async function handlePostback(ev: LineEvent) {
     await replyFlex(
       replyToken,
       buildDecisionResultCard({
-        kind,
+        kind: requestKind,
         status: "approved",
-        title: kindTitle(kind),
+        title: kindTitle(requestKind),
         detail: "บันทึกการอนุมัติเรียบร้อย ระบบแจ้งพนักงานแล้ว",
       }),
     );
     return;
   }
 
-  if (action === "reject") {
-    setPendingRejection(userId, kind, consumed.token.request_id);
-    await replyText(
-      replyToken,
-      "กรุณาพิมพ์เหตุผลที่ไม่อนุมัติเป็นข้อความถัดไป (มีเวลา 5 นาที)",
-      rejectionReasonQuickReply(),
-    );
-    return;
-  }
-
-  await replyText(replyToken, "ไม่รู้จัก action นี้");
+  setPendingRejection(userId, requestKind, consumed.token.request_id);
+  await replyText(
+    replyToken,
+    "กรุณาพิมพ์เหตุผลที่ไม่อนุมัติเป็นข้อความถัดไป (มีเวลา 5 นาที)",
+    rejectionReasonQuickReply(),
+  );
 }
 
 // =========================================================================
@@ -159,13 +172,30 @@ async function handleTextMessage(ev: LineEvent) {
     }
   }
 
-  // 2. Otherwise route to the AI agent
-  const employee = userId ? await getEmployeeByLineId(userId) : undefined;
-  const result = await runAgent(text, {
-    employeeCode: employee?.employee_code ?? undefined,
-    channel: "line",
-  });
+  // 2. Otherwise route to the AI agent, only in a one-to-one chat (never in a
+  // group or room, where others would read the answer), only for active
+  // employees of an organization in good standing, and only over data they
+  // may see.
+  if (ev.source?.type !== "user") return;
+  const scope = await agentScopeForLineUser(userId);
+  if (!scope) {
+    await replyText(
+      replyToken,
+      "ผู้ช่วย AI ใช้ได้เฉพาะพนักงานที่ได้รับอนุมัติแล้ว กรุณาลงทะเบียนผ่านลิงก์คำเชิญจากหัวหน้า หรือเปิดบริษัทใหม่ในเมนู",
+    );
+    return;
+  }
+  const message = text.trim().slice(0, 4000);
+  if (!message) return;
+  const result = await runAgent(message, { scope, channel: "line" });
   await replyText(replyToken, result.response);
+}
+
+function tokenFailureText(reason: string): string {
+  if (/already used/i.test(reason)) return "การ์ดนี้ถูกใช้ไปแล้ว";
+  if (/expired/i.test(reason)) return "การ์ดนี้หมดอายุแล้ว";
+  if (/not intended/i.test(reason)) return "การ์ดนี้ไม่ได้ส่งถึงคุณ";
+  return "ไม่พบรายการนี้ในระบบ";
 }
 
 function kindTitle(kind: ActionTokenKind): string {

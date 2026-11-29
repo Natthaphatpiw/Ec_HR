@@ -8,11 +8,14 @@ import {
   getEmployeeById,
   getLeaveBalance,
   getLeaveRequestById,
+  getOrgTrialStatus,
   getOvertimeRequestById,
   getSupervisorForEmployee,
+  listApprovalAdminsForOrg,
   listOvertimeForEmployee,
   recordNotification,
   rejectRegistration,
+  revokeActionTokensForRequest,
 } from "../data";
 import type { ActionTokenKind, Employee } from "../types";
 import { pushFlex } from "./client";
@@ -28,14 +31,41 @@ import {
 // Notify supervisor on a NEW request — sends the approval card with buttons
 // =========================================================================
 
+/**
+ * Who receives a new request card. The supervisor recorded on the request,
+ * as long as they are still an active member of the requester's organization
+ * and reachable on LINE; otherwise the organization's active reviewers (HR,
+ * supervisors, owner), never the requester. A card is never sent to someone
+ * who could not act on it, so request details do not leak to former staff.
+ */
+async function requestReviewer(
+  employeeId: string,
+  supervisorId: string | null,
+): Promise<{ ok: true; employee: Employee; supervisor: Employee } | { ok: false; reason: string }> {
+  if (!supervisorId) return { ok: false, reason: "no supervisor" };
+  const employee = await getEmployeeById(employeeId);
+  if (!employee) return { ok: false, reason: "employee not found" };
+  const assigned = await getEmployeeById(supervisorId);
+  if (
+    assigned &&
+    assigned.id !== employee.id &&
+    assigned.account_status === "active" &&
+    assigned.org_id === employee.org_id &&
+    assigned.line_user_id
+  ) {
+    return { ok: true, employee, supervisor: assigned };
+  }
+  const fallback = (await listApprovalAdminsForOrg(employee.org_id)).find((admin) => admin.id !== employee.id);
+  return fallback ? { ok: true, employee, supervisor: fallback } : { ok: false, reason: "missing line user id" };
+}
+
 export async function notifySupervisorOfLeave(requestId: string) {
   const req = await getLeaveRequestById(requestId);
-  if (!req || !req.supervisor_id) return { ok: false, reason: "no supervisor" };
-  const employee = await getEmployeeById(req.employee_id);
-  const supervisor = await getEmployeeById(req.supervisor_id);
-  if (!employee || !supervisor || !supervisor.line_user_id) {
-    return { ok: false, reason: "missing line user id" };
-  }
+  if (!req) return { ok: false, reason: "request not found" };
+  const reviewer = await requestReviewer(req.employee_id, req.supervisor_id);
+  if (!reviewer.ok) return { ok: false, reason: reviewer.reason };
+  const { employee, supervisor } = reviewer;
+  if (!supervisor.line_user_id) return { ok: false, reason: "missing line user id" };
   const approve = await createActionToken({
     action: "approve",
     kind: "leave",
@@ -62,12 +92,7 @@ export async function notifySupervisorOfLeave(requestId: string) {
       typeof res.message === "string" ? res.message :
       typeof res.status === "number" ? `LINE API ${res.status}` :
       "LINE push failed";
-    console.error("[approvals] push failed", {
-      to: supervisor.line_user_id,
-      supervisor_id: supervisor.id,
-      supervisor_name: supervisor.name_th ?? supervisor.name_en,
-      detail,
-    });
+    console.error("[approvals] push failed", { supervisor_id: supervisor.id, detail });
     return { ok: false, reason: detail, supervisor };
   }
   return { ok: true, supervisor, res };
@@ -75,12 +100,11 @@ export async function notifySupervisorOfLeave(requestId: string) {
 
 export async function notifySupervisorOfOvertime(requestId: string) {
   const req = await getOvertimeRequestById(requestId);
-  if (!req || !req.supervisor_id) return { ok: false, reason: "no supervisor" };
-  const employee = await getEmployeeById(req.employee_id);
-  const supervisor = await getEmployeeById(req.supervisor_id);
-  if (!employee || !supervisor || !supervisor.line_user_id) {
-    return { ok: false, reason: "missing line user id" };
-  }
+  if (!req) return { ok: false, reason: "request not found" };
+  const reviewer = await requestReviewer(req.employee_id, req.supervisor_id);
+  if (!reviewer.ok) return { ok: false, reason: reviewer.reason };
+  const { employee, supervisor } = reviewer;
+  if (!supervisor.line_user_id) return { ok: false, reason: "missing line user id" };
   const approve = await createActionToken({
     action: "approve",
     kind: "overtime",
@@ -111,12 +135,7 @@ export async function notifySupervisorOfOvertime(requestId: string) {
       typeof res.message === "string" ? res.message :
       typeof res.status === "number" ? `LINE API ${res.status}` :
       "LINE push failed";
-    console.error("[approvals] push failed", {
-      to: supervisor.line_user_id,
-      supervisor_id: supervisor.id,
-      supervisor_name: supervisor.name_th ?? supervisor.name_en,
-      detail,
-    });
+    console.error("[approvals] push failed", { supervisor_id: supervisor.id, detail });
     return { ok: false, reason: detail, supervisor };
   }
   return { ok: true, supervisor, res };
@@ -124,12 +143,11 @@ export async function notifySupervisorOfOvertime(requestId: string) {
 
 export async function notifySupervisorOfContact(requestId: string) {
   const req = await getContactRequestById(requestId);
-  if (!req || !req.supervisor_id) return { ok: false, reason: "no supervisor" };
-  const employee = await getEmployeeById(req.employee_id);
-  const supervisor = await getEmployeeById(req.supervisor_id);
-  if (!employee || !supervisor || !supervisor.line_user_id) {
-    return { ok: false, reason: "missing line user id" };
-  }
+  if (!req) return { ok: false, reason: "request not found" };
+  const reviewer = await requestReviewer(req.employee_id, req.supervisor_id);
+  if (!reviewer.ok) return { ok: false, reason: reviewer.reason };
+  const { employee, supervisor } = reviewer;
+  if (!supervisor.line_user_id) return { ok: false, reason: "missing line user id" };
   const approve = await createActionToken({
     action: "approve",
     kind: "contact",
@@ -154,12 +172,7 @@ export async function notifySupervisorOfContact(requestId: string) {
       typeof res.message === "string" ? res.message :
       typeof res.status === "number" ? `LINE API ${res.status}` :
       "LINE push failed";
-    console.error("[approvals] push failed", {
-      to: supervisor.line_user_id,
-      supervisor_id: supervisor.id,
-      supervisor_name: supervisor.name_th ?? supervisor.name_en,
-      detail,
-    });
+    console.error("[approvals] push failed", { supervisor_id: supervisor.id, detail });
     return { ok: false, reason: detail, supervisor };
   }
   return { ok: true, supervisor, res };
@@ -193,6 +206,58 @@ export async function notifyHrOfRegistration(employeeId: string, hrTargets: Empl
 }
 
 // =========================================================================
+// Who may decide: the person pressing a card button must still be an active
+// member of the requester's organization, and that organization must be in
+// good standing. The single-use token already pins the intended approver.
+// =========================================================================
+
+export type ApproverCheck = { ok: true; approver: Employee } | { ok: false; reason: string };
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+async function requestSubjectId(kind: ActionTokenKind, requestId: string): Promise<string | undefined> {
+  switch (kind) {
+    case "leave":
+      return (await getLeaveRequestById(requestId))?.employee_id;
+    case "overtime":
+      return (await getOvertimeRequestById(requestId))?.employee_id;
+    case "contact":
+      return (await getContactRequestById(requestId))?.employee_id;
+    case "registration":
+      // Registration cards carry the applicant's own employee id.
+      return requestId;
+  }
+}
+
+export async function authorizeApprover(
+  kind: ActionTokenKind,
+  requestId: string,
+  approverId: string | null | undefined,
+): Promise<ApproverCheck> {
+  if (!approverId || !UUID_PATTERN.test(approverId)) {
+    return { ok: false, reason: "บัญชี LINE นี้ไม่ได้เป็นผู้อนุมัติในระบบ" };
+  }
+  const approver = await getEmployeeById(approverId);
+  if (!approver || approver.account_status !== "active") {
+    return { ok: false, reason: "บัญชีของคุณไม่มีสิทธิ์อนุมัติแล้ว" };
+  }
+  const subjectId = await requestSubjectId(kind, requestId);
+  const subject = subjectId ? await getEmployeeById(subjectId) : undefined;
+  if (!subject) return { ok: false, reason: "ไม่พบคำขอนี้ในระบบ" };
+  if (subject.org_id !== approver.org_id) return { ok: false, reason: "คำขอนี้ไม่ได้อยู่ในองค์กรของคุณ" };
+  const trial = await getOrgTrialStatus(approver.org_id);
+  if (!trial.ok) {
+    return {
+      ok: false,
+      reason: trial.reason === "deactivated"
+        ? "องค์กรถูกระงับการใช้งาน กรุณาติดต่อทีมงาน"
+        : "ครบกำหนดทดลองใช้แล้ว กรุณาติดต่อทีมงานเพื่อใช้งานต่อ",
+    };
+  }
+  return { ok: true, approver };
+}
+
+// =========================================================================
 // Apply a decision and notify the employee (called from postback / FSM)
 // =========================================================================
 
@@ -215,9 +280,13 @@ export async function applyDecision(
   approverId: string,
   reason?: string | null,
 ): Promise<DecisionApplied | DecisionFailed> {
+  const authorized = await authorizeApprover(kind, requestId, approverId);
+  if (!authorized.ok) return { ok: false, reason: authorized.reason };
+
   if (kind === "leave") {
     const updated = await decideLeaveRequest(requestId, decision, approverId, reason);
-    if (!updated) return { ok: false, reason: "leave request not found" };
+    if (!updated) return { ok: false, reason: ALREADY_DECIDED };
+    await revokeActionTokensForRequest(kind, requestId);
     const employee = await getEmployeeById(updated.employee_id);
     if (!employee?.line_user_id) {
       return { ok: true, kind, status: decision, notified: false };
@@ -242,7 +311,8 @@ export async function applyDecision(
 
   if (kind === "overtime") {
     const updated = await decideOvertimeRequest(requestId, decision, approverId, reason);
-    if (!updated) return { ok: false, reason: "OT request not found" };
+    if (!updated) return { ok: false, reason: ALREADY_DECIDED };
+    await revokeActionTokensForRequest(kind, requestId);
     const employee = await getEmployeeById(updated.employee_id);
     if (!employee?.line_user_id) {
       return { ok: true, kind, status: decision, notified: false };
@@ -267,7 +337,8 @@ export async function applyDecision(
 
   if (kind === "contact") {
     const updated = await decideContactRequest(requestId, decision, approverId, reason);
-    if (!updated) return { ok: false, reason: "contact request not found" };
+    if (!updated) return { ok: false, reason: ALREADY_DECIDED };
+    await revokeActionTokensForRequest(kind, requestId);
     const employee = await getEmployeeById(updated.employee_id);
     if (!employee?.line_user_id) {
       return { ok: true, kind, status: decision, notified: false };
@@ -299,7 +370,9 @@ export async function applyDecision(
       const updated = await approveRegistration(requestId, approverId, {
         employee_code: code,
       });
-      if (!updated?.line_user_id) {
+      if (!updated) return { ok: false, reason: ALREADY_DECIDED };
+      await revokeActionTokensForRequest(kind, requestId);
+      if (!updated.line_user_id) {
         return { ok: true, kind, status: decision, notified: false };
       }
       const card = buildDecisionResultCard({
@@ -314,7 +387,9 @@ export async function applyDecision(
       return { ok: true, kind, status: decision, notified: true };
     }
     const updated = await rejectRegistration(requestId, approverId, reason ?? "ไม่ระบุเหตุผล");
-    if (!updated?.line_user_id) {
+    if (!updated) return { ok: false, reason: ALREADY_DECIDED };
+    await revokeActionTokensForRequest(kind, requestId);
+    if (!updated.line_user_id) {
       return { ok: true, kind, status: decision, notified: false };
     }
     const card = buildDecisionResultCard({
@@ -331,6 +406,8 @@ export async function applyDecision(
 
   return { ok: false, reason: "unknown kind" };
 }
+
+const ALREADY_DECIDED = "คำขอนี้ถูกพิจารณาไปแล้ว";
 
 async function nextEmployeeCode(): Promise<string> {
   const { listEmployees } = await import("../data");

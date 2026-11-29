@@ -12,7 +12,8 @@
     "check:workforce-guardrails": "node --experimental-strip-types scripts/check-workforce-assistant-guardrails.mjs",
     "check:workforce-analytics": "node --experimental-strip-types scripts/check-workforce-analytics-boundaries.mjs",
     "check:liff-login": "node scripts/check-liff-session.mjs && node scripts/check-liff-client-cache.mjs",
-    "check:login-redis": "node scripts/check-login-redis.mjs"
+    "check:login-redis": "node scripts/check-login-redis.mjs",
+    "check:tenant-guards": "node scripts/check-liff-actions.mjs && node scripts/check-tenant-guards.mjs"
   },
   "dependencies": {
     "@hookform/resolvers": "^3.9.1",

@@ -21,6 +21,7 @@ import {
   SOCIAL_SECURITY_CONFIGS,
 } from "./demo-data";
 import { hasSupabaseConfig, supabaseAdmin } from "./supabase/admin";
+import { canEditProfileField, PROFILE_FIELD_LABELS, type ProfileFieldKey } from "./profile-policy";
 import type {
   ActionToken,
   ActionTokenAction,
@@ -408,14 +409,24 @@ export async function getEmployeeByNationalId(nationalId: string): Promise<Emplo
   return (data as Employee) ?? undefined;
 }
 
+/** Active HR accounts that can receive LINE approval cards. */
 export async function listHrEmployees(orgId?: string): Promise<Employee[]> {
   if (isDemo()) {
     return EMPLOYEES.filter(
-      (e) => e.role === "hr" && e.line_user_id && (orgId ? e.org_id === orgId : true),
+      (e) =>
+        e.role === "hr" &&
+        e.account_status === "active" &&
+        e.line_user_id &&
+        (orgId ? e.org_id === orgId : true),
     );
   }
   const sb = supabaseAdmin();
-  let q = sb.from("employees").select("*").eq("role", "hr").not("line_user_id", "is", null);
+  let q = sb
+    .from("employees")
+    .select("*")
+    .eq("role", "hr")
+    .eq("account_status", "active")
+    .not("line_user_id", "is", null);
   if (orgId) q = q.eq("org_id", orgId);
   const { data, error } = await q;
   if (error) throw new Error(`listHrEmployees: ${error.message}`);
@@ -423,17 +434,20 @@ export async function listHrEmployees(orgId?: string): Promise<Employee[]> {
 }
 
 /**
- * Notification fallback for new tenants: the first registrant of a brand-new
- * tenant is both employee and "boss" — there's no HR. In that case, every
- * supervisor in the org becomes a notify target. If still empty, the owner.
+ * Who reviews a registration when the inviting supervisor cannot: active HR,
+ * otherwise active supervisors, otherwise the owner. Only active accounts
+ * bound to LINE qualify, so a pending applicant can never review anyone.
  */
 export async function listApprovalAdminsForOrg(orgId: string): Promise<Employee[]> {
   const hr = await listHrEmployees(orgId);
   if (hr.length > 0) return hr;
-  const all = await listEmployeesForOrg(orgId);
-  const sups = all.filter((e) => e.is_supervisor && e.line_user_id);
+  const all = (await listEmployeesForOrg(orgId)).filter(
+    (e) => e.account_status === "active" && e.line_user_id,
+  );
+  const sups = all.filter((e) => e.is_supervisor);
   if (sups.length > 0) return sups;
-  return all.filter((e) => e.line_user_id);
+  const organization = await getOrganizationById(orgId);
+  return all.filter((e) => e.id === organization?.owner_employee_id);
 }
 
 export async function listTeamForSupervisor(supervisorId: string): Promise<Employee[]> {
@@ -640,6 +654,11 @@ export async function getOrgInviteByToken(token: string): Promise<ResolvedInvite
   const supervisor = invite.set_supervisor_id
     ? await getEmployeeById(invite.set_supervisor_id)
     : undefined;
+  // A link stops working once the person who issued it is no longer an
+  // active member of that organization: they must not keep admitting people.
+  if (invite.set_supervisor_id && (!supervisor || supervisor.org_id !== org.id || supervisor.account_status !== "active")) {
+    return undefined;
+  }
   return { invite, org, supervisor };
 }
 
@@ -995,10 +1014,20 @@ export async function registerEmployee(input: RegistrationInput): Promise<Regist
     Object.assign(row, grantToFkPatch(supervisor.id, grant));
   }
 
-  const employee =
-    existingByLine && existingByLine.account_status === "inactive"
-      ? await updateEmployeeRow(existingByLine.id, row)
-      : await persistEmployee(row);
+  // Re-applying to the SAME company reuses the rejected row (its id and seat).
+  // Joining a DIFFERENT company starts a new row: history rows are keyed by
+  // employee id only, so reusing the id would hand the old company's
+  // attendance, leave and payroll to the new one. The old row keeps its
+  // history in its own organization and gives up the LINE binding.
+  let employee: Employee | undefined;
+  if (existingByLine && existingByLine.account_status === "inactive" && existingByLine.org_id === org.id) {
+    employee = await updateEmployeeRow(existingByLine.id, row);
+  } else {
+    if (existingByLine && existingByLine.account_status === "inactive") {
+      await updateEmployeeRow(existingByLine.id, { line_user_id: null });
+    }
+    employee = await persistEmployee(row);
+  }
   if (!employee) {
     return { ok: false, message: "ลงทะเบียนไม่สำเร็จ กรุณาลองใหม่อีกครั้ง", organization: org };
   }
@@ -1050,16 +1079,17 @@ export async function registerSupervisor(input: RegistrationInput): Promise<Regi
     return { ok: false, message: "กรุณากรอกชื่อบริษัท / ธุรกิจ" };
   }
 
-  // Resolve the tenant FIRST as a lookup only (do NOT create yet) so a failed
-  // registration never leaves an orphan org, and so we can distinguish a brand
-  // new company (created===true → owner auto-activation) from joining an
-  // existing one (stays pending_review, approved by the owner).
+  // This flow only ever opens a NEW company. Joining an existing company by
+  // typing its name let anyone place themselves in another tenant's approval
+  // path, so people who belong to an existing company join through its
+  // invite link instead, and the name is never echoed back with any detail.
   const existingOrg = await findOrganizationByBusinessName(input.business_name);
+  if (existingOrg) return companyNameTaken();
 
   // A brand-new company has no members yet, so declaring a team by name is
   // invalid there — the team joins via the invite link instead.
   const declaredSubs = (input.subordinates ?? []).filter((l) => l.name.trim());
-  if (!existingOrg && declaredSubs.length > 0) {
+  if (declaredSubs.length > 0) {
     return {
       ok: false,
       message: "บริษัทใหม่ยังไม่มีพนักงานให้เพิ่มเป็นลูกน้อง — ลบรายชื่อออก แล้วเชิญทีมภายหลังผ่านลิงก์คำเชิญ",
@@ -1067,36 +1097,18 @@ export async function registerSupervisor(input: RegistrationInput): Promise<Regi
     };
   }
 
-  // Resolve EVERY declared subordinate name (existing org only) BEFORE any
-  // write — block if any didn't match.
-  const resolved: Array<{ link: SubordinateLink; employee: Employee }> = [];
-  if (existingOrg) {
-    const unresolved: string[] = [];
-    for (const link of declaredSubs) {
-      const match = await findEmployeeByNameInOrg(existingOrg.id, link.name);
-      if (!match) unresolved.push(link.name);
-      else resolved.push({ link, employee: match });
-    }
-    if (unresolved.length > 0) {
-      return {
-        ok: false,
-        message: `ไม่พบลูกน้องชื่อ ${unresolved
-          .map((n) => `"${n}"`)
-          .join(", ")} ในบริษัท ${existingOrg.business_name} — แก้ไขชื่อหรือเอาออกก่อนส่ง`,
-        unresolvedSubordinateNames: unresolved,
-        organization: existingOrg,
-      };
-    }
-  }
-
   // Create the org only now that validation passed (no orphan on early return).
-  const created = !existingOrg;
-  const org =
-    existingOrg ??
-    (await createOrganization({
+  let org: Organization;
+  try {
+    org = await createOrganization({
       business_name: input.business_name.trim(),
       business_type: input.business_type,
-    }));
+    });
+  } catch (error) {
+    // Two people opening the same name at once: the unique index decides.
+    if (error instanceof Error && /duplicate key|unique/i.test(error.message)) return companyNameTaken();
+    throw error;
+  }
 
   const seatCheck = await canAcceptNewSeat(org.id);
   if (!seatCheck.ok) {
@@ -1117,41 +1129,18 @@ export async function registerSupervisor(input: RegistrationInput): Promise<Regi
     role: "supervisor",
     is_supervisor: true,
   });
-  newRow.subordinate_ids = resolved.map((r) => r.employee.id);
-  // Defer the actual approval-FK rewiring on existing employees until this
-  // supervisor is APPROVED — never repoint a real employee's approver to an
-  // unapproved outsider. Stash the intended grants on metadata; approveRegistration
-  // applies them. (A brand-new org has no resolved subordinates, so this is empty.)
-  if (resolved.length > 0) {
-    newRow.metadata = {
-      ...(newRow.metadata ?? {}),
-      pending_subordinate_grants: resolved.map((r) => ({
-        employee_id: r.employee.id,
-        leave: !!r.link.grant.leave,
-        overtime: !!r.link.grant.overtime,
-        contact: !!r.link.grant.contact,
-      })),
-    };
-  }
   const supervisor = await persistEmployee(newRow);
 
   // Brand-new company: the registrant is the owner/boss. Auto-activate them
   // (nobody else can approve the first person) and mint their reusable company
-  // invite link. A supervisor who joins an EXISTING org stays pending_review,
-  // is approved by the owner/HR (which then wires their declared team), and
-  // generates their own invite from /liff/invite once active.
+  // invite link.
   let activated = false;
   let invite: OrgInvite | undefined;
-  if (created) {
-    const activatedRow = await activateOwner(supervisor.id, org.id);
-    if (activatedRow) {
-      Object.assign(supervisor, activatedRow);
-      activated = true;
-      // A brand-new company has no pre-existing team, but honor any deferred
-      // grants for completeness before handing over the invite.
-      await applyPendingSubordinateGrants(supervisor);
-      invite = await createOrgInvite({ orgId: org.id, supervisorId: supervisor.id });
-    }
+  const activatedRow = await activateOwner(supervisor.id, org.id);
+  if (activatedRow) {
+    Object.assign(supervisor, activatedRow);
+    activated = true;
+    invite = await createOrgInvite({ orgId: org.id, supervisorId: supervisor.id });
   }
 
   return {
@@ -1162,6 +1151,15 @@ export async function registerSupervisor(input: RegistrationInput): Promise<Regi
     trial: seatCheck.trial,
     activated,
     invite,
+  };
+}
+
+function companyNameTaken(): RegisterResult {
+  return {
+    ok: false,
+    message:
+      "มีบริษัทชื่อนี้ในระบบแล้ว หากคุณทำงานที่บริษัทนี้ กรุณาขอลิงก์คำเชิญจากเจ้าของบริษัท " +
+      "หากเป็นบริษัทอื่นที่ชื่อซ้ำ กรุณาเพิ่มรายละเอียด เช่น สาขาหรือจังหวัด",
   };
 }
 
@@ -1202,12 +1200,17 @@ export async function getProfileEditPermission(
   actorId: string,
   targetId: string,
 ): Promise<ProfileEditPermission> {
-  if (actorId === targetId) return "self";
   const actor = await getEmployeeById(actorId);
+  if (!actor || actor.account_status !== "active") return "denied";
+  // The owner administers the company, including their own record, often
+  // before any HR account exists.
+  const organization = await getOrganizationById(actor.org_id);
+  const isOwner = organization?.owner_employee_id === actor.id;
+  if (actorId === targetId) return isOwner ? "hr" : "self";
   const target = await getEmployeeById(targetId);
-  if (!actor || !target) return "denied";
+  if (!target) return "denied";
   if (actor.org_id !== target.org_id) return "denied";
-  if (actor.role === "hr") return "hr";
+  if (actor.role === "hr" || isOwner) return "hr";
   const isLead =
     target.leave_supervisor_id === actorId ||
     target.ot_supervisor_id === actorId ||
@@ -1227,12 +1230,20 @@ export async function updateEmployeeProfile(
   const before = await getEmployeeById(targetId);
   if (!before) return { ok: false, message: "ไม่พบพนักงาน" };
 
-  // Strip undefined keys so we don't accidentally null fields out
+  // Strip undefined keys so we don't accidentally null fields out. A field the
+  // editor may not change is accepted only when it carries the current value.
   const cleaned: Partial<Employee> = {};
   for (const [k, v] of Object.entries(patch)) {
     if (v === undefined) continue;
+    const field = k as ProfileFieldKey;
+    if (!(field in PROFILE_FIELD_LABELS)) continue;
+    if (!canEditProfileField(permission, field)) {
+      if (sameProfileValue((before as unknown as Record<string, unknown>)[k], v)) continue;
+      return { ok: false, message: `คุณไม่มีสิทธิ์แก้ไข${PROFILE_FIELD_LABELS[field]}` };
+    }
     (cleaned as Record<string, unknown>)[k] = v;
   }
+  if (Object.keys(cleaned).length === 0) return { ok: true, message: "ไม่มีข้อมูลที่เปลี่ยนแปลง", employee: before };
 
   const updated = await updateEmployeeRow(targetId, cleaned);
   if (!updated) return { ok: false, message: "อัปเดตไม่สำเร็จ" };
@@ -1270,6 +1281,11 @@ export async function updateEmployeeProfile(
   }
 
   return { ok: true, message: "บันทึกแล้ว", employee: updated };
+}
+
+function sameProfileValue(current: unknown, next: unknown): boolean {
+  const normalize = (value: unknown) => (value === null || value === undefined || value === "" ? null : String(value));
+  return normalize(current) === normalize(next);
 }
 
 export async function listProfileEditsForTarget(
@@ -1312,7 +1328,9 @@ export async function approveRegistration(
   patch: { employee_code: string; role?: Employee["role"]; base_salary?: number },
 ): Promise<Employee | undefined> {
   const before = await getEmployeeById(employeeId);
-  if (!before) return undefined;
+  // An application is decided once; a leftover card button cannot re-approve
+  // an active member or reactivate a rejected one.
+  if (!before || !isPendingApplication(before)) return undefined;
   // Preserve the applicant's existing role (e.g. a supervisor stays a
   // supervisor) unless the approver explicitly overrides it — the LINE
   // fast-track approval used to force 'employee', demoting supervisors.
@@ -1322,7 +1340,7 @@ export async function approveRegistration(
   let updated: Employee | undefined;
   if (isDemo()) {
     const e = EMPLOYEES.find((x) => x.id === employeeId);
-    if (!e) return undefined;
+    if (!e || !isPendingApplication(e)) return undefined;
     e.account_status = "active";
     e.employee_code = patch.employee_code;
     e.role = nextRole;
@@ -1343,9 +1361,11 @@ export async function approveRegistration(
         approved_by_id: approverId,
       })
       .eq("id", employeeId)
+      .in("account_status", PENDING_APPLICATION_STATUSES)
       .select("*")
-      .single();
+      .maybeSingle();
     if (error) throw new Error(`approveRegistration: ${error.message}`);
+    if (!data) return undefined;
     updated = data as Employee;
   }
 
@@ -1363,7 +1383,7 @@ export async function rejectRegistration(
 ): Promise<Employee | undefined> {
   if (isDemo()) {
     const e = EMPLOYEES.find((x) => x.id === employeeId);
-    if (!e) return undefined;
+    if (!e || !isPendingApplication(e)) return undefined;
     e.account_status = "inactive";
     e.rejection_reason = reason;
     e.approved_at = new Date().toISOString();
@@ -1380,10 +1400,17 @@ export async function rejectRegistration(
       approved_by_id: approverId,
     })
     .eq("id", employeeId)
+    .in("account_status", PENDING_APPLICATION_STATUSES)
     .select("*")
-    .single();
+    .maybeSingle();
   if (error) throw new Error(`rejectRegistration: ${error.message}`);
-  return data as Employee;
+  return (data as Employee | null) ?? undefined;
+}
+
+const PENDING_APPLICATION_STATUSES: Employee["account_status"][] = ["pending_review", "awaiting_supervisor"];
+
+function isPendingApplication(employee: Employee): boolean {
+  return PENDING_APPLICATION_STATUSES.includes(employee.account_status);
 }
 
 // =========================================================================
@@ -1576,7 +1603,8 @@ export async function decideLeaveRequest(
 ): Promise<LeaveRequest | undefined> {
   if (isDemo()) {
     const row = LEAVE_REQUESTS.find((r) => r.id === id);
-    if (!row) return undefined;
+    // A request is decided once; the second button of the card cannot flip it.
+    if (!row || row.status !== "pending") return undefined;
     row.status = decision;
     row.approver_id = approverId;
     row.decision_reason = decision === "rejected" ? (reason ?? null) : null;
@@ -1593,10 +1621,11 @@ export async function decideLeaveRequest(
       decided_at: new Date().toISOString(),
     })
     .eq("id", id)
+    .eq("status", "pending")
     .select("*")
-    .single();
+    .maybeSingle();
   if (error) throw new Error(`decideLeaveRequest: ${error.message}`);
-  return data as LeaveRequest;
+  return (data as LeaveRequest | null) ?? undefined;
 }
 
 export async function getLeaveRequestById(id: string): Promise<LeaveRequest | undefined> {
@@ -1759,7 +1788,8 @@ export async function decideOvertimeRequest(
 ): Promise<OvertimeRequest | undefined> {
   if (isDemo()) {
     const row = OVERTIME_REQUESTS.find((r) => r.id === id);
-    if (!row) return undefined;
+    // A request is decided once; the second button of the card cannot flip it.
+    if (!row || row.status !== "pending") return undefined;
     row.status = decision;
     row.approver_id = approverId;
     row.decision_reason = decision === "rejected" ? (reason ?? null) : null;
@@ -1776,10 +1806,11 @@ export async function decideOvertimeRequest(
       decided_at: new Date().toISOString(),
     })
     .eq("id", id)
+    .eq("status", "pending")
     .select("*")
-    .single();
+    .maybeSingle();
   if (error) throw new Error(`decideOvertimeRequest: ${error.message}`);
-  return data as OvertimeRequest;
+  return (data as OvertimeRequest | null) ?? undefined;
 }
 
 export async function getOvertimeRequestById(id: string): Promise<OvertimeRequest | undefined> {
@@ -1869,7 +1900,8 @@ export async function decideContactRequest(
 ): Promise<ContactRequest | undefined> {
   if (isDemo()) {
     const row = CONTACT_REQUESTS.find((r) => r.id === id);
-    if (!row) return undefined;
+    // A request is decided once; the second button of the card cannot flip it.
+    if (!row || row.status !== "pending") return undefined;
     row.status = decision;
     row.approver_id = approverId;
     row.decision_reason = decision === "rejected" ? (reason ?? null) : null;
@@ -1886,10 +1918,11 @@ export async function decideContactRequest(
       decided_at: new Date().toISOString(),
     })
     .eq("id", id)
+    .eq("status", "pending")
     .select("*")
-    .single();
+    .maybeSingle();
   if (error) throw new Error(`decideContactRequest: ${error.message}`);
-  return data as ContactRequest;
+  return (data as ContactRequest | null) ?? undefined;
 }
 
 export async function getContactRequestById(id: string): Promise<ContactRequest | undefined> {
@@ -2226,13 +2259,19 @@ export async function createSupervisorAssignment(input: {
   return { assignment, entries };
 }
 
-export async function listPendingScheduleChanges(): Promise<ScheduleChange[]> {
-  if (isDemo()) return SCHEDULE_CHANGES.filter((c) => c.notified_at === null);
+/** Unsent schedule-change notices for the given employees only. */
+export async function listPendingScheduleChanges(employeeIds: string[]): Promise<ScheduleChange[]> {
+  if (employeeIds.length === 0) return [];
+  if (isDemo()) {
+    const ids = new Set(employeeIds);
+    return SCHEDULE_CHANGES.filter((c) => c.notified_at === null && ids.has(c.employee_id));
+  }
   const sb = supabaseAdmin();
   const { data, error } = await sb
     .from("schedule_changes")
     .select("*")
-    .is("notified_at", null);
+    .is("notified_at", null)
+    .in("employee_id", employeeIds);
   if (error) throw new Error(`listPendingScheduleChanges: ${error.message}`);
   return (data ?? []) as ScheduleChange[];
 }
@@ -2296,6 +2335,59 @@ export async function createActionToken(input: {
     .single();
   if (error) throw new Error(`createActionToken: ${error.message}`);
   return data as unknown as ActionToken;
+}
+
+/**
+ * Validate a card token without using it up, so authorization can run first
+ * and a refused click leaves the card usable once the problem is fixed.
+ */
+export async function inspectActionToken(
+  tokenStr: string,
+  intendedUserId: string | null,
+): Promise<{ ok: true; token: ActionToken } | { ok: false; reason: string }> {
+  let t: ActionToken | undefined;
+  if (isDemo()) {
+    t = ACTION_TOKENS.find((x) => x.token === tokenStr);
+  } else {
+    const sb = supabaseAdmin();
+    const { data, error } = await sb
+      .from("line_action_tokens")
+      .select("token, action, kind:request_kind, request_id, intended_user_id, used_at, expires_at, created_at")
+      .eq("token", tokenStr)
+      .maybeSingle();
+    if (error) throw new Error(`inspectActionToken: ${error.message}`);
+    t = (data as unknown as ActionToken | null) ?? undefined;
+  }
+  if (!t) return { ok: false, reason: "unknown token" };
+  if (t.used_at) return { ok: false, reason: "token already used" };
+  if (new Date(t.expires_at) < new Date()) return { ok: false, reason: "token expired" };
+  if (t.intended_user_id && t.intended_user_id !== intendedUserId) {
+    return { ok: false, reason: "token is not intended for this approver" };
+  }
+  return { ok: true, token: t };
+}
+
+/**
+ * Once a request is decided, every card button issued for it stops working:
+ * the other button, copies sent to other reviewers, and cards from an earlier
+ * application by the same person.
+ */
+export async function revokeActionTokensForRequest(kind: ActionTokenKind, requestId: string): Promise<void> {
+  const now = new Date().toISOString();
+  if (isDemo()) {
+    for (const t of ACTION_TOKENS) {
+      if (t.kind === kind && t.request_id === requestId && !t.used_at) t.used_at = now;
+    }
+    return;
+  }
+  const sb = supabaseAdmin();
+  const { error } = await sb
+    .from("line_action_tokens")
+    .update({ used_at: now })
+    .eq("request_kind", kind)
+    .eq("request_id", requestId)
+    .is("used_at", null);
+  if (error) throw new Error(`revokeActionTokensForRequest: ${error.message}`);
 }
 
 export async function consumeActionToken(

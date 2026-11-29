@@ -20,7 +20,7 @@ export default async function CheckinPage() {
   const [shifts, organization, initialStatus, locale] = await Promise.all([
     listShifts(employee.org_id),
     getOrganization(employee.org_id),
-    loadCheckinStatus(guard.lineUserId),
+    loadCheckinStatus(),
     getLocale(),
   ]);
   const morning = shifts.find((s) => s.name === "Morning Shift") ?? shifts[0];

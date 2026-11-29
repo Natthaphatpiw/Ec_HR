@@ -1,4 +1,5 @@
 import { TOOLS, getToolByName } from "./tools";
+import type { AgentScope } from "./scope";
 
 export interface AgentResult {
   response: string;
@@ -27,16 +28,16 @@ function detectIntent(message: string): { tool: string; input: Record<string, un
   const code = codeMatch?.[0]?.toUpperCase();
 
   if (m.includes("balance") || m.includes("สิทธิลา") || m.includes("假期") || m.includes("余额")) {
-    return { tool: "get_leave_balance", input: { employee_code: code ?? "EMP001" } };
+    return { tool: "get_leave_balance", input: { employee_code: code } };
   }
   if (m.includes("late") || m.includes("สาย") || m.includes("迟到")) {
-    return { tool: "list_attendance", input: { date: "2026-05-09" } };
+    return { tool: "list_attendance", input: {} };
   }
   if (m.includes("attendance") || m.includes("ตอกบัตร") || m.includes("打卡") || m.includes("clock")) {
     return { tool: "list_attendance", input: { employee_code: code ?? undefined } };
   }
   if (m.includes("payroll") || m.includes("payslip") || m.includes("salary") || m.includes("net pay") || m.includes("เงินเดือน") || m.includes("薪") || m.includes("工资")) {
-    return { tool: "get_payroll_summary", input: { employee_code: code ?? "EMP001" } };
+    return { tool: "get_payroll_summary", input: { employee_code: code } };
   }
   if (m.includes("schedule") || m.includes("shift") || m.includes("ตารางกะ") || m.includes("排班") || m.includes("班次")) {
     return { tool: "suggest_shift_schedule", input: { department: "Production" } };
@@ -104,11 +105,22 @@ function fallbackFormat(toolName: string, result: unknown): string {
   return JSON.stringify(result, null, 2);
 }
 
-async function runAnthropic(message: string, employeeCode?: string): Promise<AgentResult> {
+function scopeNote(scope: AgentScope): string {
+  const who = scope.actor.employee_code ?? "an employee";
+  const reach =
+    scope.level === "organization"
+      ? "their whole organization"
+      : scope.level === "team"
+        ? "themselves and their team"
+        : "only their own records";
+  return `[Asking on behalf of ${who}. They may see ${reach}; tools refuse anything else.] `;
+}
+
+async function runAnthropic(message: string, scope: AgentScope): Promise<AgentResult> {
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) throw new Error("no-key");
 
-  const userPrefix = employeeCode ? `[Asking on behalf of ${employeeCode}] ` : "";
+  const userPrefix = scopeNote(scope);
   const toolDefs = TOOLS.map((t) => ({
     name: t.name,
     description: t.description,
@@ -162,7 +174,7 @@ async function runAnthropic(message: string, employeeCode?: string): Promise<Age
         const tool = getToolByName(block.name);
         if (!tool) continue;
         toolsUsed.push(block.name);
-        const result = await tool.run(block.input);
+        const result = await tool.run(block.input, scope);
         toolResults.push({
           type: "tool_result",
           tool_use_id: block.id,
@@ -179,7 +191,8 @@ async function runAnthropic(message: string, employeeCode?: string): Promise<Age
   return { response: "Agent reached step limit without final answer.", tools_used: toolsUsed };
 }
 
-async function runFallback(message: string, employeeCode?: string): Promise<AgentResult> {
+async function runFallback(message: string, scope: AgentScope): Promise<AgentResult> {
+  const employeeCode = scope.actor.employee_code ?? undefined;
   const intent = detectIntent(message);
   if (!intent) {
     return {
@@ -195,23 +208,28 @@ async function runFallback(message: string, employeeCode?: string): Promise<Agen
   if (!tool) {
     return { response: `Unknown tool: ${intent.tool}`, tools_used: [] };
   }
-  const result = await tool.run(intent.input);
+  const result = await tool.run(intent.input, scope);
   return {
     response: fallbackFormat(intent.tool, result),
     tools_used: [intent.tool],
   };
 }
 
+/**
+ * Answer one message for an authenticated caller. The scope comes from the
+ * server-side identity (LIFF session or LINE webhook user), never from the
+ * request body, and bounds every tool the agent can run.
+ */
 export async function runAgent(
   message: string,
-  context: { employeeCode?: string; channel?: string } = {},
+  context: { scope: AgentScope; channel?: string },
 ): Promise<AgentResult> {
   try {
     if (process.env.ANTHROPIC_API_KEY) {
-      return await runAnthropic(message, context.employeeCode);
+      return await runAnthropic(message, context.scope);
     }
   } catch (err) {
     console.warn("Anthropic call failed, using fallback:", err);
   }
-  return runFallback(message, context.employeeCode);
+  return runFallback(message, context.scope);
 }

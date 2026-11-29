@@ -14,11 +14,8 @@ import { submitOvertimeRequest } from "@/app/liff/request-ot/actions";
 
 const HOURLY_RATE = 86; // 15000 / 22 days / 8 hours ≈ 86 baht/h
 
-export function OtForm({ employeeId, lineUserId }: {
-  employeeId?: string;
-  /** Verified by the server session; the form never asks the LINE SDK for it. */
-  lineUserId?: string;
-}) {
+// The server action identifies the employee from the verified LINE session.
+export function OtForm() {
   const t = useTranslations("liff.requestOt");
   const [date, setDate] = useState("");
   const [hours, setHours] = useState("3");
@@ -40,8 +37,6 @@ export function OtForm({ employeeId, lineUserId }: {
       return;
     }
     const fd = new FormData();
-    if (lineUserId) fd.set("lineUserId", lineUserId);
-    if (employeeId) fd.set("employeeId", employeeId);
     fd.set("date", date);
     fd.set("hours", hours);
     fd.set("reason", reason);

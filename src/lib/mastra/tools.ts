@@ -3,26 +3,47 @@ import {
   getEmployeeByLineId,
   getEmployeeName,
   getLeaveBalance,
+  isDemoMode,
   listAttendanceForEmployee,
   listAttendanceLogs,
-  listEmployees,
-  listLeaveRequests,
-  listOvertimeRequests,
+  listLeaveRequestsForOrg,
+  listOvertimeRequestsForOrg,
   listPayrollsForEmployee,
 } from "@/lib/data";
+import type { Employee } from "@/lib/types";
+import { agentToday, bangkokDate, bangkokTime, canViewPayroll, type AgentScope } from "./scope";
 
 export interface AgentTool {
   name: string;
   description: string;
   input_schema: Record<string, unknown>;
-  run: (input: Record<string, unknown>) => Promise<unknown>;
+  /** Every tool reads only what the caller's scope allows. */
+  run: (input: Record<string, unknown>, scope: AgentScope) => Promise<unknown>;
+}
+
+const NOT_VISIBLE = { error: "Employee not found in your organization or team" };
+// Canned demo content must never be presented as facts about a real tenant.
+const NOT_AVAILABLE = { error: "This feature is not available yet" };
+const MAX_ROWS = 50;
+
+function limitFrom(input: Record<string, unknown>, fallback: number): number {
+  const value = Number(input.limit);
+  return Number.isFinite(value) && value > 0 ? Math.min(Math.floor(value), MAX_ROWS) : fallback;
+}
+
+/** An employee the caller is allowed to see, looked up by code or LINE id. */
+async function findVisible(input: Record<string, unknown>, scope: AgentScope): Promise<Employee | undefined> {
+  const code = typeof input.employee_code === "string" ? input.employee_code.trim() : "";
+  const lineId = typeof input.line_user_id === "string" ? input.line_user_id.trim() : "";
+  const found = code ? await getEmployeeByCode(code) : lineId ? await getEmployeeByLineId(lineId) : undefined;
+  return found && scope.members.has(found.id) ? found : undefined;
 }
 
 export const TOOLS: AgentTool[] = [
   {
     name: "get_employee",
     description:
-      "Look up an employee by their employee_code (e.g. 'EMP001') or LINE user id. Returns name, role, department, position.",
+      "Look up an employee you are allowed to see by their employee_code (e.g. 'EMP001') or LINE user id. Returns name, role, department, position.",
     input_schema: {
       type: "object",
       properties: {
@@ -30,15 +51,9 @@ export const TOOLS: AgentTool[] = [
         line_user_id: { type: "string", description: "LINE user ID starting with 'U'" },
       },
     },
-    run: async (input) => {
-      const code = input.employee_code as string | undefined;
-      const lineId = input.line_user_id as string | undefined;
-      const e = code
-        ? await getEmployeeByCode(code)
-        : lineId
-          ? await getEmployeeByLineId(lineId)
-          : undefined;
-      if (!e) return { error: "Employee not found" };
+    run: async (input, scope) => {
+      const e = await findVisible(input, scope);
+      if (!e) return NOT_VISIBLE;
       return {
         employee_code: e.employee_code,
         name: getEmployeeName(e, "en"),
@@ -46,7 +61,7 @@ export const TOOLS: AgentTool[] = [
         role: e.role,
         department: e.department,
         position: e.position,
-        base_salary: e.base_salary,
+        base_salary: canViewPayroll(scope, e.id) ? e.base_salary : undefined,
         line_bound: !!e.line_user_id,
       };
     },
@@ -54,7 +69,7 @@ export const TOOLS: AgentTool[] = [
   {
     name: "list_attendance",
     description:
-      "List recent attendance logs for one employee (by code) or all employees on a date. Returns time, type (in/out), status (ontime/late).",
+      "List recent attendance logs for one employee (by code) or for everyone you may see on a date. Times are Asia/Bangkok. Returns time, type (in/out), status.",
     input_schema: {
       type: "object",
       properties: {
@@ -63,47 +78,47 @@ export const TOOLS: AgentTool[] = [
         limit: { type: "number", default: 10 },
       },
     },
-    run: async (input) => {
-      const limit = (input.limit as number) ?? 10;
-      const date = (input.date as string) ?? "2026-05-09";
+    run: async (input, scope) => {
+      const limit = limitFrom(input, 10);
       if (input.employee_code) {
-        const emp = await getEmployeeByCode(input.employee_code as string);
-        if (!emp) return { error: "Employee not found" };
+        const emp = await findVisible(input, scope);
+        if (!emp) return NOT_VISIBLE;
         const logs = (await listAttendanceForEmployee(emp.id)).slice(0, limit);
         return logs.map((l) => ({
-          date: l.timestamp.slice(0, 10),
-          time: l.timestamp.slice(11, 16),
+          date: bangkokDate(new Date(l.timestamp)),
+          time: bangkokTime(new Date(l.timestamp)),
           type: l.type,
           status: l.status,
         }));
       }
-      const all = await listAttendanceLogs();
-      const filtered = all.filter((l) => l.timestamp.startsWith(date)).slice(0, limit);
-      const employees = await listEmployees();
-      const empMap = new Map(employees.map((e) => [e.id, e]));
-      return filtered.map((l) => {
-        const e = empMap.get(l.employee_id);
-        return {
-          employee_code: e?.employee_code,
-          name: e ? getEmployeeName(e, "en") : "?",
-          time: l.timestamp.slice(11, 16),
-          type: l.type,
-          status: l.status,
-        };
-      });
+      const date = typeof input.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(input.date) ? input.date : agentToday();
+      const logs = await listAttendanceLogs(scope.orgId);
+      return logs
+        .filter((l) => scope.members.has(l.employee_id) && bangkokDate(new Date(l.timestamp)) === date)
+        .slice(0, limit)
+        .map((l) => {
+          const e = scope.members.get(l.employee_id);
+          return {
+            employee_code: e?.employee_code,
+            name: e ? getEmployeeName(e, "en") : "?",
+            time: bangkokTime(new Date(l.timestamp)),
+            type: l.type,
+            status: l.status,
+          };
+        });
     },
   },
   {
     name: "get_leave_balance",
-    description: "Get an employee's annual / sick / personal leave balance",
+    description: "Get the annual / sick / personal leave balance of an employee you may see",
     input_schema: {
       type: "object",
       properties: { employee_code: { type: "string" } },
       required: ["employee_code"],
     },
-    run: async (input) => {
-      const emp = await getEmployeeByCode(input.employee_code as string);
-      if (!emp) return { error: "Employee not found" };
+    run: async (input, scope) => {
+      const emp = await findVisible(input, scope);
+      if (!emp) return NOT_VISIBLE;
       const b = await getLeaveBalance(emp.id);
       return {
         employee_code: emp.employee_code,
@@ -115,20 +130,20 @@ export const TOOLS: AgentTool[] = [
   },
   {
     name: "list_pending_approvals",
-    description: "Return all pending leave and overtime requests across the org",
+    description: "Return pending leave and overtime requests of the people you may see",
     input_schema: { type: "object", properties: {} },
-    run: async () => {
-      const [leaves, ots, employees] = await Promise.all([
-        listLeaveRequests(),
-        listOvertimeRequests(),
-        listEmployees(),
+    run: async (_input, scope) => {
+      const [leaves, ots] = await Promise.all([
+        listLeaveRequestsForOrg(scope.orgId),
+        listOvertimeRequestsForOrg(scope.orgId),
       ]);
-      const empMap = new Map(employees.map((e) => [e.id, e]));
+      const code = (employeeId: string) => scope.members.get(employeeId)?.employee_code;
       return {
         leaves: leaves
-          .filter((l) => l.status === "pending")
+          .filter((l) => l.status === "pending" && scope.members.has(l.employee_id))
+          .slice(0, MAX_ROWS)
           .map((l) => ({
-            employee: empMap.get(l.employee_id)?.employee_code,
+            employee: code(l.employee_id),
             type: l.leave_type,
             from: l.start_date,
             to: l.end_date,
@@ -136,9 +151,10 @@ export const TOOLS: AgentTool[] = [
             reason: l.reason,
           })),
         overtime: ots
-          .filter((o) => o.status === "pending")
+          .filter((o) => o.status === "pending" && scope.members.has(o.employee_id))
+          .slice(0, MAX_ROWS)
           .map((o) => ({
-            employee: empMap.get(o.employee_id)?.employee_code,
+            employee: code(o.employee_id),
             date: o.date,
             hours: o.hours,
             reason: o.reason,
@@ -148,7 +164,8 @@ export const TOOLS: AgentTool[] = [
   },
   {
     name: "get_payroll_summary",
-    description: "Get payroll summary for an employee (latest 6 months) or for one specific month",
+    description:
+      "Get the payroll summary (latest 6 months or one month) of yourself, or of anyone in the organization if you are HR, an executive or the owner",
     input_schema: {
       type: "object",
       properties: {
@@ -156,11 +173,11 @@ export const TOOLS: AgentTool[] = [
         month_year: { type: "string", description: "Format YYYY-MM" },
       },
     },
-    run: async (input) => {
-      const code = input.employee_code as string | undefined;
-      if (!code) return { error: "employee_code required" };
-      const emp = await getEmployeeByCode(code);
-      if (!emp) return { error: "Employee not found" };
+    run: async (input, scope) => {
+      if (!input.employee_code) return { error: "employee_code required" };
+      const emp = await findVisible(input, scope);
+      if (!emp) return NOT_VISIBLE;
+      if (!canViewPayroll(scope, emp.id)) return { error: "Payroll of this employee is not available to you" };
       const payrolls = await listPayrollsForEmployee(emp.id);
       const filtered = input.month_year
         ? payrolls.filter((p) => p.month_year === input.month_year)
@@ -186,10 +203,10 @@ export const TOOLS: AgentTool[] = [
         days: { type: "number", default: 7 },
       },
     },
-    run: async (input) => {
-      const dept = (input.department as string) ?? "Production";
-      const employees = await listEmployees();
-      const team = employees.filter((e) => e.department === dept);
+    run: async (input, scope) => {
+      if (!isDemoMode()) return NOT_AVAILABLE;
+      const dept = typeof input.department === "string" && input.department ? input.department : "Production";
+      const team = Array.from(scope.members.values()).filter((e) => e.department === dept);
       return {
         department: dept,
         suggestions: [
@@ -207,14 +224,16 @@ export const TOOLS: AgentTool[] = [
       type: "object",
       properties: { date: { type: "string", description: "ISO date YYYY-MM-DD" } },
     },
-    run: async () => {
+    run: async (_input, scope) => {
+      if (!isDemoMode()) return NOT_AVAILABLE;
+      const visibleCodes = new Set(Array.from(scope.members.values()).map((e) => e.employee_code));
       return {
         date: "2026-05-10",
         risk: "moderate",
         flagged_employees: [
           { code: "EMP010", reason: "Late 3 times this week" },
           { code: "EMP007", reason: "Unbound LINE account, no clock-in last 2 days" },
-        ],
+        ].filter((flag) => visibleCodes.has(flag.code)),
         suggested_action: "Send a check-in nudge via LINE OA at 06:30",
       };
     },
@@ -232,7 +251,7 @@ export const TOOLS: AgentTool[] = [
       required: ["topic"],
     },
     run: async (input) => {
-      const topic = input.topic as string;
+      const topic = String(input.topic ?? "").slice(0, 200);
       const lang = (input.language as string) ?? "th";
       const templates: Record<string, string> = {
         en: `Hi team, ${topic}. Please confirm by replying YES in this chat. — HR`,

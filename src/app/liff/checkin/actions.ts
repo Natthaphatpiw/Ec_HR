@@ -1,11 +1,7 @@
 "use server";
 
-import {
-  getEmployeeByLineId,
-  getLastAttendanceLog,
-  getOrganization,
-  recordAttendance,
-} from "@/lib/data";
+import { getLastAttendanceLog, recordAttendance } from "@/lib/data";
+import { requireLiffActor } from "@/lib/liff-actor";
 import type { AttendanceLog, AttendanceType } from "@/lib/types";
 import { haversineMeters } from "@/lib/utils";
 
@@ -24,6 +20,9 @@ interface PublicAttendance {
   longitude: number | null;
 }
 
+const EMPTY_STATUS: CheckinStatus = { employeeId: null, lastLog: null, hasOpenSession: false };
+const MAX_REASON_LENGTH = 500;
+
 function publicLog(log: AttendanceLog | undefined): PublicAttendance | null {
   if (!log) return null;
   return {
@@ -35,16 +34,20 @@ function publicLog(log: AttendanceLog | undefined): PublicAttendance | null {
   };
 }
 
-export async function loadCheckinStatus(lineUserId: string): Promise<CheckinStatus> {
-  if (!lineUserId) return { employeeId: null, lastLog: null, hasOpenSession: false };
-  const e = await getEmployeeByLineId(lineUserId);
-  if (!e) return { employeeId: null, lastLog: null, hasOpenSession: false };
-  const last = await getLastAttendanceLog(e.id);
+async function statusFor(employeeId: string): Promise<CheckinStatus> {
+  const last = await getLastAttendanceLog(employeeId);
   return {
-    employeeId: e.id,
+    employeeId,
     lastLog: publicLog(last),
     hasOpenSession: last?.type === "in",
   };
+}
+
+/** Check-in status of the signed-in employee. */
+export async function loadCheckinStatus(): Promise<CheckinStatus> {
+  const actor = await requireLiffActor();
+  if (!actor.ok) return EMPTY_STATUS;
+  return statusFor(actor.employee.id);
 }
 
 export interface CheckinResult {
@@ -54,24 +57,22 @@ export interface CheckinResult {
 }
 
 export async function clockAction(input: {
-  lineUserId: string;
   type: AttendanceType;
   latitude?: number;
   longitude?: number;
   reason?: string;
 }): Promise<CheckinResult> {
-  if (!input.lineUserId) {
-    return { ok: false, message: "ไม่พบข้อมูล LINE — โปรดเปิดผ่านแอป LINE" };
-  }
-  const employee = await getEmployeeByLineId(input.lineUserId);
-  if (!employee) {
-    return { ok: false, message: "ยังไม่ลงทะเบียน — โปรดลงทะเบียนก่อน" };
-  }
-  if (employee.account_status !== "active") {
-    return { ok: false, message: "บัญชียังไม่ active — รอ HR / หัวหน้าอนุมัติ" };
-  }
+  const actor = await requireLiffActor();
+  if (!actor.ok) return { ok: false, message: actor.message };
+  const { employee, organization } = actor;
 
-  const organization = await getOrganization(employee.org_id);
+  if (input?.type !== "in" && input?.type !== "out") {
+    return { ok: false, message: "ประเภทการลงเวลาไม่ถูกต้อง" };
+  }
+  const latitude = coordinate(input.latitude, 90);
+  const longitude = coordinate(input.longitude, 180);
+  const reason = typeof input.reason === "string" ? input.reason.trim().slice(0, MAX_REASON_LENGTH) : "";
+
   if (organization.geofence_enabled) {
     const centerLat = finiteNumber(organization.geofence_lat);
     const centerLng = finiteNumber(organization.geofence_lng);
@@ -83,8 +84,6 @@ export async function clockAction(input: {
       };
     }
 
-    const latitude = finiteNumber(input.latitude ?? null);
-    const longitude = finiteNumber(input.longitude ?? null);
     if (latitude === null || longitude === null) {
       return {
         ok: false,
@@ -104,19 +103,23 @@ export async function clockAction(input: {
   const res = await recordAttendance({
     employee_id: employee.id,
     type: input.type,
-    latitude: input.latitude ?? null,
-    longitude: input.longitude ?? null,
-    reason: input.reason ?? null,
+    latitude,
+    longitude,
+    reason: reason || null,
   });
   if (!res.ok) {
     return { ok: false, message: res.message };
   }
-  const fresh = await loadCheckinStatus(input.lineUserId);
-  return { ok: true, message: res.message, status: fresh };
+  return { ok: true, message: res.message, status: await statusFor(employee.id) };
 }
 
 function finiteNumber(value: number | null): number | null {
   if (value === null) return null;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+function coordinate(value: unknown, limit: number): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  return Math.abs(value) <= limit ? value : null;
 }

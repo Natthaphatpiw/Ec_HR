@@ -240,10 +240,7 @@ export function SupervisorSchedule({
         onClose={() => setCreateOpen(null)}
         onSave={(input) => {
           startTransition(async () => {
-            const res = await saveSupervisorAssignment({
-              supervisorId: supervisor.id,
-              ...input,
-            });
+            const res = await saveSupervisorAssignment(input);
             if (!res.ok) {
               toast.error(res.message ?? "บันทึกไม่สำเร็จ");
               return;

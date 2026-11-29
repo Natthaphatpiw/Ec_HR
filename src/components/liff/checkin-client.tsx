@@ -98,7 +98,6 @@ export function CheckinClient(props: CheckinProps) {
     }
     startTransition(async () => {
       const r = await clockAction({
-        lineUserId,
         type,
         latitude: position?.lat,
         longitude: position?.lng,

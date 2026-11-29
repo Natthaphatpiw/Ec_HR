@@ -51,12 +51,10 @@ interface CellSelection {
 }
 
 export function EmployeeSchedule({
-  employeeId,
   employeeName,
   weekStart,
   entries,
 }: {
-  employeeId: string;
   employeeName: string;
   weekStart: string;
   entries: ScheduleEntry[];
@@ -158,12 +156,10 @@ export function EmployeeSchedule({
           if (!selection) return;
           startTransition(async () => {
             const res = await saveScheduleEntry({
-              employeeId,
               date: selection.date,
               entryType: selection.entryType,
               hours,
               notes,
-              byId: employeeId,
             });
             if (!res.ok) {
               toast.error(res.message ?? "บันทึกไม่สำเร็จ");
@@ -177,12 +173,14 @@ export function EmployeeSchedule({
         onDelete={() => {
           if (!selection?.existing) return;
           startTransition(async () => {
-            await removeScheduleEntry({
-              employeeId,
+            const res = await removeScheduleEntry({
               date: selection.date,
               entryType: selection.entryType,
-              byId: employeeId,
             });
+            if (!res.ok) {
+              toast.error(res.message ?? "ลบไม่สำเร็จ");
+              return;
+            }
             toast.success("ลบแล้ว");
             setSelection(null);
             router.refresh();

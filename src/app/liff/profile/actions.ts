@@ -2,12 +2,12 @@
 
 import {
   getEmployeeById,
-  getEmployeeByLineId,
   getProfileEditPermission,
-  listTeamForSupervisor,
   updateEmployeeProfile,
   type ProfileEditableFields,
 } from "@/lib/data";
+import { activeTeamOf, isRecordId, requireLiffActor } from "@/lib/liff-actor";
+import { canSeeSensitiveProfile, type ProfileEditorRole } from "@/lib/profile-policy";
 import type { Employee, HomeLocationSource } from "@/lib/types";
 
 export interface ProfileBundle {
@@ -47,7 +47,9 @@ export interface PublicEmployee {
   employee_code: string | null;
 }
 
-function publicEmployee(e: Employee): PublicEmployee {
+/** Supervisors never receive a team member's ID card, bank, or pay numbers. */
+function publicEmployee(e: Employee, viewer: ProfileEditorRole = "self"): PublicEmployee {
+  const sensitive = canSeeSensitiveProfile(viewer);
   return {
     id: e.id,
     name_th: e.name_th,
@@ -61,11 +63,11 @@ function publicEmployee(e: Employee): PublicEmployee {
     shift_group: e.shift_group,
     phone: e.phone,
     date_of_birth: e.date_of_birth,
-    national_id: e.national_id,
+    national_id: sensitive ? e.national_id : null,
     address: e.address,
     emergency_contact: e.emergency_contact,
-    bank_account: e.bank_account,
-    base_salary: e.base_salary,
+    bank_account: sensitive ? e.bank_account : null,
+    base_salary: sensitive ? e.base_salary : null,
     hire_date: e.hire_date,
     employment_type: e.employment_type,
     gender: e.gender,
@@ -81,28 +83,29 @@ function publicEmployee(e: Employee): PublicEmployee {
   };
 }
 
-export async function loadProfileBundle(lineUserId: string): Promise<ProfileBundle | null> {
-  if (!lineUserId) return null;
-  const me = await getEmployeeByLineId(lineUserId);
-  if (!me) return null;
-  const team = me.is_supervisor ? await listTeamForSupervisor(me.id) : [];
+/** Profile of the signed-in employee and, for supervisors, their team. */
+export async function loadProfileBundle(): Promise<ProfileBundle | null> {
+  const actor = await requireLiffActor();
+  if (!actor.ok) return null;
+  const me = actor.employee;
+  const team = me.is_supervisor ? await activeTeamOf(me) : [];
   return {
     me: publicEmployee(me),
-    team: team.map(publicEmployee),
+    team: team.map((member) => publicEmployee(member, "supervisor")),
   };
 }
 
 export async function loadEmployeeForEdit(
-  actorLineUserId: string,
   targetId: string,
-): Promise<{ ok: true; target: PublicEmployee; permission: "self" | "supervisor" | "hr" } | { ok: false; reason: string }> {
-  const actor = await getEmployeeByLineId(actorLineUserId);
-  if (!actor) return { ok: false, reason: "not registered" };
-  const perm = await getProfileEditPermission(actor.id, targetId);
+): Promise<{ ok: true; target: PublicEmployee; permission: ProfileEditorRole } | { ok: false; reason: string }> {
+  const actor = await requireLiffActor();
+  if (!actor.ok) return { ok: false, reason: actor.message };
+  if (!isRecordId(targetId)) return { ok: false, reason: "not found" };
+  const perm = await getProfileEditPermission(actor.employee.id, targetId);
   if (perm === "denied") return { ok: false, reason: "no permission" };
   const target = await getEmployeeById(targetId);
   if (!target) return { ok: false, reason: "not found" };
-  return { ok: true, target: publicEmployee(target), permission: perm };
+  return { ok: true, target: publicEmployee(target, perm), permission: perm };
 }
 
 export interface ProfilePatchResult {
@@ -132,12 +135,15 @@ function parseHomeSource(raw: string | undefined): HomeLocationSource | undefine
 }
 
 export async function submitProfilePatch(
-  actorLineUserId: string,
   targetId: string,
   formData: FormData,
 ): Promise<ProfilePatchResult> {
-  const actor = await getEmployeeByLineId(actorLineUserId);
-  if (!actor) return { ok: false, message: "ไม่พบบัญชีของคุณในระบบ" };
+  const signedIn = await requireLiffActor();
+  if (!signedIn.ok) return { ok: false, message: signedIn.message };
+  const actor = signedIn.employee;
+  if (!isRecordId(targetId) || !(formData instanceof FormData)) {
+    return { ok: false, message: "ข้อมูลไม่ถูกต้อง" };
+  }
 
   const patch: ProfileEditableFields = {
     name_th: optionalString(formData.get("nameTh")),
@@ -163,5 +169,10 @@ export async function submitProfilePatch(
   if (!res.ok || !res.employee) {
     return { ok: false, message: res.message };
   }
-  return { ok: true, message: res.message, employee: publicEmployee(res.employee) };
+  const viewer = await getProfileEditPermission(actor.id, targetId);
+  return {
+    ok: true,
+    message: res.message,
+    employee: publicEmployee(res.employee, viewer === "denied" ? "supervisor" : viewer),
+  };
 }

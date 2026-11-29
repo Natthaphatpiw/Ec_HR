@@ -15,7 +15,6 @@ import {
   Loader2,
   Locate,
   MapPin,
-  Plus,
   Send,
   ShieldX,
   Trash2,
@@ -27,7 +26,6 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import {
   Select,
@@ -62,14 +60,6 @@ const TOTAL_STEPS = 5;
 
 type StepKey = "company" | "personal" | "job" | "location" | "team";
 const STEP_KEYS: StepKey[] = ["company", "personal", "job", "location", "team"];
-
-interface SubordinateRow {
-  id: string;
-  name: string;
-  grantLeave: boolean;
-  grantOvertime: boolean;
-  grantContact: boolean;
-}
 
 function parseMapsUrl(raw: string): { lat: number; lng: number } | null {
   if (!raw) return null;
@@ -132,10 +122,7 @@ export function SupervisorRegisterForm() {
   const [emergencyContact, setEmergencyContact] = useState("");
   const [mapsUrl, setMapsUrl] = useState("");
 
-  // Step 4 — team
-  const [hasTeam, setHasTeam] = useState(false);
-  const [subs, setSubs] = useState<SubordinateRow[]>([]);
-
+  // Step 4 — consent and photo
   const [pdpaConsent, setPdpaConsent] = useState(false);
 
   // Optional profile photo
@@ -199,24 +186,6 @@ export function SupervisorRegisterForm() {
     if (alreadyActive) router.replace("/liff");
   }, [alreadyActive, router]);
 
-  function addSubordinate() {
-    setSubs((rows) => [
-      ...rows,
-      {
-        id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        name: "",
-        grantLeave: true,
-        grantOvertime: true,
-        grantContact: true,
-      },
-    ]);
-  }
-  function removeSubordinate(id: string) {
-    setSubs((rows) => rows.filter((r) => r.id !== id));
-  }
-  function patchSubordinate(id: string, patch: Partial<SubordinateRow>) {
-    setSubs((rows) => rows.map((r) => (r.id === id ? { ...r, ...patch } : r)));
-  }
 
   function validateStep(): string | null {
     if (step === 0) {
@@ -228,11 +197,6 @@ export function SupervisorRegisterForm() {
       if (nationalId && !/^\d{13}$/.test(nationalId.trim())) return "เลขบัตรประชาชนต้องเป็นตัวเลข 13 หลัก";
     }
     if (step === 4) {
-      if (hasTeam) {
-        for (const s of subs) {
-          if (!s.name.trim()) return "มีลูกน้องที่ยังไม่ได้กรอกชื่อ — ลบหรือกรอกให้ครบ";
-        }
-      }
       if (!pdpaConsent) return "โปรดยอมรับเงื่อนไข PDPA";
     }
     return null;
@@ -303,23 +267,6 @@ export function SupervisorRegisterForm() {
     fd.set("address", address.trim());
     fd.set("emergencyContact", emergencyContact.trim());
     fd.set("profilePhotoUrl", profileUrl);
-    if (hasTeam) {
-      fd.set(
-        "subordinatesJson",
-        JSON.stringify(
-          subs
-            .filter((s) => s.name.trim())
-            .map((s) => ({
-              name: s.name.trim(),
-              grant: {
-                leave: s.grantLeave,
-                overtime: s.grantOvertime,
-                contact: s.grantContact,
-              },
-            })),
-        ),
-      );
-    }
     if (pdpaConsent) fd.set("pdpaConsent", "on");
 
     startTransition(async () => {
@@ -465,11 +412,6 @@ export function SupervisorRegisterForm() {
           )}
           {step === 4 && (
             <TeamStep
-              hasTeam={hasTeam} setHasTeam={setHasTeam}
-              subs={subs}
-              addSubordinate={addSubordinate}
-              removeSubordinate={removeSubordinate}
-              patchSubordinate={patchSubordinate}
               pdpaConsent={pdpaConsent} setPdpaConsent={setPdpaConsent}
               profilePreview={profilePreview} setProfilePreview={setProfilePreview}
               profileUrl={profileUrl} setProfileUrl={setProfileUrl}
@@ -511,7 +453,7 @@ function StepIndicator({ step, total, stepNameKey }: { step: number; total: numb
     personal: "ข้อมูลส่วนตัว",
     job: "ตำแหน่งและเงินเดือน",
     location: "ที่อยู่และตำแหน่ง",
-    team: "ลูกทีมและความยินยอม",
+    team: "รูปโปรไฟล์และความยินยอม",
   };
   return (
     <div className="space-y-2">
@@ -576,7 +518,7 @@ function CompanyStep(p: {
     <div className="space-y-4">
       <div className="rounded-xl bg-orange-50 px-3 py-2.5 text-[12px] text-orange-700">
         <Building2 className="mr-1.5 inline h-3.5 w-3.5" />
-        หากชื่อนี้ยังไม่เคยมีในระบบ จะสร้างองค์กรใหม่ให้ — คุณจะเป็น "เจ้าของ" และทดลองใช้ฟรี 10 คน × 30 วัน
+        ระบบจะเปิดบริษัทใหม่ให้ คุณจะเป็น "เจ้าของ" และทดลองใช้ฟรี 10 คน × 30 วัน หากบริษัทของคุณเปิดไว้แล้ว ให้ขอลิงก์คำเชิญจากเจ้าของบริษัทแทน
       </div>
       <Field label="ชื่อบริษัท / ธุรกิจ">
         <Input
@@ -784,87 +726,19 @@ function LocationStep(p: {
 }
 
 function TeamStep(p: {
-  hasTeam: boolean; setHasTeam: (v: boolean) => void;
-  subs: SubordinateRow[];
-  addSubordinate: () => void;
-  removeSubordinate: (id: string) => void;
-  patchSubordinate: (id: string, patch: Partial<SubordinateRow>) => void;
   pdpaConsent: boolean; setPdpaConsent: (v: boolean) => void;
   profilePreview: string; setProfilePreview: (v: string) => void;
   profileUrl: string; setProfileUrl: (v: string) => void;
 }) {
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between rounded-xl border border-navy-100 bg-navy-50/40 px-3 py-3">
-        <div className="flex items-center gap-2">
-          <Users className="h-4 w-4 text-orange-500" />
-          <div>
-            <div className="text-sm font-semibold text-navy-900">มีลูกน้องในทีม</div>
-            <div className="text-[11px] text-navy-500">
-              เลือกชื่อลูกน้องที่อยู่ในระบบบริษัทเดียวกัน — เพิ่มทีหลังก็ได้
-            </div>
-          </div>
-        </div>
-        <Switch checked={p.hasTeam} onCheckedChange={p.setHasTeam} />
+      <div className="flex items-start gap-2 rounded-xl border border-navy-100 bg-navy-50/40 px-3 py-3 text-[12px] leading-relaxed text-navy-600">
+        <Users className="mt-0.5 h-4 w-4 shrink-0 text-orange-500" />
+        <span>
+          หลังเปิดบริษัท คุณจะได้ลิงก์และ QR คำเชิญ ส่งให้ลูกทีมสมัครเข้าบริษัท
+          แล้วอนุมัติแต่ละคนผ่านการ์ดใน LINE
+        </span>
       </div>
-
-      {p.hasTeam && (
-        <Card>
-          <CardContent className="space-y-3 p-4">
-            {p.subs.length === 0 && (
-              <div className="rounded-md bg-navy-50 px-3 py-2 text-[11px] text-navy-500">
-                ยังไม่มีลูกน้องในรายการ — กดปุ่ม "เพิ่มลูกน้อง" ด้านล่าง
-              </div>
-            )}
-            {p.subs.map((row, idx) => (
-              <div key={row.id} className="space-y-2 rounded-lg border border-navy-100 p-3">
-                <div className="flex items-center justify-between">
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-navy-500">
-                    ลูกน้อง #{idx + 1}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => p.removeSubordinate(row.id)}
-                    className="rounded-full p-1 text-red-500 hover:bg-red-50"
-                    aria-label="remove"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-                <Field label="ชื่อลูกน้อง (ต้องตรงกับชื่อในระบบ)">
-                  <Input
-                    value={row.name}
-                    onChange={(e) => p.patchSubordinate(row.id, { name: e.target.value })}
-                    placeholder="เช่น สมชาย ใจดี"
-                  />
-                </Field>
-                <div className="space-y-1.5">
-                  <Label className="text-[11px]">สิทธิ์ที่คุณจะอนุมัติให้</Label>
-                  <PermissionMini
-                    label="ลา"
-                    checked={row.grantLeave}
-                    onChange={(v) => p.patchSubordinate(row.id, { grantLeave: v })}
-                  />
-                  <PermissionMini
-                    label="OT"
-                    checked={row.grantOvertime}
-                    onChange={(v) => p.patchSubordinate(row.id, { grantOvertime: v })}
-                  />
-                  <PermissionMini
-                    label="ติดต่อ / นัดพบ"
-                    checked={row.grantContact}
-                    onChange={(v) => p.patchSubordinate(row.id, { grantContact: v })}
-                  />
-                </div>
-              </div>
-            ))}
-            <Button type="button" variant="outline" size="sm" onClick={p.addSubordinate}>
-              <Plus className="h-3.5 w-3.5" />
-              เพิ่มลูกน้อง
-            </Button>
-          </CardContent>
-        </Card>
-      )}
 
       <PhotoField
         label="รูปโปรไฟล์ (ทางเลือก)"
@@ -895,23 +769,6 @@ function TeamStep(p: {
         </span>
       </label>
     </div>
-  );
-}
-
-function PermissionMini({
-  label,
-  checked,
-  onChange,
-}: {
-  label: string;
-  checked: boolean;
-  onChange: (v: boolean) => void;
-}) {
-  return (
-    <label className="flex items-center justify-between rounded-md bg-navy-50 px-2.5 py-1.5">
-      <span className="text-xs text-navy-700">{label}</span>
-      <Switch checked={checked} onCheckedChange={onChange} />
-    </label>
   );
 }
 

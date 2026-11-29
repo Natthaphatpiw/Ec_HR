@@ -2,7 +2,8 @@ import { LiffHeader } from "@/components/liff/header";
 import { LiffInit } from "@/components/liff/liff-init";
 import { NeedsRegistration } from "@/components/liff/needs-registration";
 import { ProfileShell } from "@/components/liff/profile-shell";
-import { getRegistrationStatus } from "@/lib/data";
+import { TrialBlockedView } from "@/components/liff/trial-gate";
+import { getOrgTrialStatus, getRegistrationStatus } from "@/lib/data";
 import { getLiffUserIdFromCookie } from "@/lib/liff-session";
 import { loadProfileBundle } from "./actions";
 
@@ -34,7 +35,18 @@ export default async function ProfilePage() {
       </>
     );
   }
-  const bundle = await loadProfileBundle(lineUserId);
+  const trial = await getOrgTrialStatus(registration.employee.org_id);
+  if (!trial.ok) {
+    return (
+      <>
+        <LiffHeader title="โปรไฟล์" />
+        <main className="px-4 pb-6 pt-3">
+          <TrialBlockedView trial={trial} />
+        </main>
+      </>
+    );
+  }
+  const bundle = await loadProfileBundle();
   if (!bundle) {
     return (
       <>
@@ -49,7 +61,7 @@ export default async function ProfilePage() {
     <>
       <LiffHeader title="โปรไฟล์" />
       <main className="px-4 pb-6 pt-3">
-        <ProfileShell bundle={bundle} lineUserId={lineUserId} />
+        <ProfileShell bundle={bundle} />
       </main>
     </>
   );
